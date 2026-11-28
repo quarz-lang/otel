@@ -39,10 +39,33 @@ class TraceParentTest < Test::Case
   def test_a_later_version
     tp = parse("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-what-the-future-holds").as(OTel::TraceParent)
     assert_true(tp.sampled?)
+    # The flags as received, for a reader...
     assert_equal(3, tp.flags)
-    # Written back as version 00.
-    assert_equal("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03", tp.to_s)
+    # ...but written back as version 00 with only `sampled` (level 1,
+    # "Other Flags": vendors MUST set the others to zero).
+    assert_equal("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", tp.to_s)
+    assert_equal("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00",
+                 parse("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-fe").as(OTel::TraceParent).to_s)
     assert_nil(parse("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03what"))
+  end
+
+  # A value is checked where it is made, so it can only be written as a
+  # valid header: `new` and `with` refuse what `parse?` refuses.
+  def test_construction_is_checked
+    trace = Bytes.from_hex("4bf92f3577b34da6a3ce929d0e0e4736")
+    parent = Bytes.from_hex("00f067aa0ba902b7")
+    ok = OTel::TraceParent.new(trace, parent, 1)
+    assert_equal("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", ok.to_s)
+    [
+      -> { OTel::TraceParent.new(b"x", parent, 1) },
+      -> { OTel::TraceParent.new(trace, b"y", 1) },
+      -> { OTel::TraceParent.new(Bytes.from_hex("00" * 16), parent, 1) },
+      -> { OTel::TraceParent.new(trace, Bytes.from_hex("00" * 8), 1) },
+      -> { OTel::TraceParent.new(trace, parent, 999) },
+      -> { OTel::TraceParent.new(trace, parent, -1) },
+      -> { ok.with(flags: 256) },
+      -> { ok.with(trace_id: b"short") }
+    ].each { |f| assert_raise(ArgumentError) { f.call } }
   end
 
   def test_surrounding_whitespace

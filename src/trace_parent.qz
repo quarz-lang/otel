@@ -14,14 +14,33 @@ data TraceParent(
   trace_id: Bytes,
   # 8 bytes, never all zero: the span that sent the request.
   parent_id: Bytes,
-  # The trace flags (bit 0, `sampled`; the others kept as received).
+  # The trace flags as received, 0 to 255 (bit 0, `sampled`; the others
+  # kept for a reader, never written: see [to_s]).
   flags: Int
 )
+  # The header's parts, checked: [ArgumentError] for a trace id that is
+  # not 16 bytes, a parent id that is not 8, an id of zeros, or flags
+  # outside 0..255; so that a value, made here, by [parse?] or by `with`,
+  # can only be written as a valid header.
+  def initialize(trace_id: Bytes, parent_id: Bytes, flags: Int)
+    raise ArgumentError.new("a trace id is 16 bytes, not #{trace_id.size}") unless trace_id.size == 16
+    raise ArgumentError.new("a parent id is 8 bytes, not #{parent_id.size}") unless parent_id.size == 8
+    raise ArgumentError.new("a trace id of zeros is invalid") if trace_id.to_a.all? { |b| b == 0 }
+    raise ArgumentError.new("a parent id of zeros is invalid") if parent_id.to_a.all? { |b| b == 0 }
+    raise ArgumentError.new("trace flags are 0 to 255, not #{flags}") unless flags >= 0 && flags <= 255
+    @trace_id = trace_id
+    @parent_id = parent_id
+    @flags = flags
+  end
+
   # Whether the caller recorded the trace (flag 0x01).
   def sampled? -> Bool = flags & 1 == 1
 
-  # The header, version 00, lowercase hex.
-  def to_s -> String = "00-#{trace_id.hex}-#{parent_id.hex}-#{TraceParent.hex2(flags)}"
+  # The header, version 00, lowercase hex, with only the flag version 00
+  # defines: W3C Trace Context level 1, "Other Flags": "The behavior of
+  # other flags, such as (`00000100`) is not defined and is reserved for
+  # future use. Vendors MUST set those to zero."
+  def to_s -> String = "00-#{trace_id.hex}-#{parent_id.hex}-#{TraceParent.hex2(flags & 1)}"
 
   # The header `text` as a receiver reads it, or nil when it is not one:
   # nil for an unknown shape, uppercase hex, version `ff`, an all-zero
