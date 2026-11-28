@@ -1,0 +1,116 @@
+# Which traces are recorded: a decision for each new root span, which
+# its children follow (`ParentBased`), as the OpenTelemetry SDK
+# specification's samplers make it ("Sampling", trace/sdk.md).
+#
+# ```
+# OTel::Sampler.parse("parentbased_traceidratio", "0.25").description
+# # => "ParentBased{root=TraceIdRatioBased{0.25}}"
+# ```
+enum Sampler
+  # Every trace.
+  variant AlwaysOn
+  # No trace.
+  variant AlwaysOff
+  # A trace when its id's randomness falls in the ratio (0.0 to 1.0):
+  # deterministic for an id, and a higher ratio keeps every trace a
+  # lower one keeps. A ratio above 1.0 keeps every trace, below 0.0 or
+  # NaN none (a variant cannot check its field where it is made: the
+  # decision gives each such ratio this meaning, the safe direction for
+  # NaN).
+  variant TraceIdRatio(ratio: Float)
+  # A span with a parent follows the parent's decision (sampled or not,
+  # local or from `traceparent`); a root span asks `root`.
+  variant ParentBased(root: Sampler)
+
+  # The decision for a new span of the trace `trace_id`; `parent_sampled`
+  # is the parent's decision, nil for a root span.
+  def sample?(trace_id: Bytes, parent_sampled: Bool?) -> Bool
+    case self
+    in AlwaysOn then true
+    in AlwaysOff then false
+    in TraceIdRatio(ratio:) then Sampler.randomness(trace_id) >= Sampler.threshold(ratio)
+    in ParentBased(root:)
+      parent_sampled.nil? ? root.sample?(trace_id, nil) : parent_sampled == true
+    end
+  end
+
+  # As the specification names samplers: `AlwaysOnSampler`,
+  # `TraceIdRatioBased{0.25}`, `ParentBased{root=AlwaysOnSampler}`.
+  def description -> String
+    case self
+    in AlwaysOn then "AlwaysOnSampler"
+    in AlwaysOff then "AlwaysOffSampler"
+    in TraceIdRatio(ratio:) then "TraceIdRatioBased{#{ratio}}"
+    in ParentBased(root:) then "ParentBased{root=#{root.description}}"
+    end
+  end
+
+  # As [description].
+  def to_s -> String = description
+
+  # The sampler `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` name
+  # (`sampler`, `arg`; nil when unset), as the specification's
+  # environment variables say: the name in any case; an unknown name
+  # (and the Jaeger remote samplers, not supported here) warned about
+  # and ignored, giving the default `parentbased_always_on`. The
+  # argument is read only for the two ratio samplers, which take one: a
+  # value that is not a number from 0 to 1 is warned about and ignored,
+  # giving the ratio 1.0; for the others, which take none, it is ignored
+  # silently. Each warning goes to `warn`.
+  #
+  # ```
+  # OTel::Sampler.parse(nil, nil).description           # => "ParentBased{root=AlwaysOnSampler}"
+  # OTel::Sampler.parse("TraceIdRatio", "0.5").description   # => "TraceIdRatioBased{0.5}"
+  # ```
+  def self.parse(sampler: String?, arg: String?, warn: (String) -> Void = ->(m: String) { STDERR.puts "otel: #{m}"; nil }) -> Sampler
+    default = ParentBased.new(AlwaysOn)
+    return default if sampler.nil? || sampler.strip.empty?
+    name = sampler.strip.downcase
+    ratio = 1.0
+    if (a = arg) && (name == "traceidratio" || name == "parentbased_traceidratio")
+      text = a.strip
+      parsed = text.match?(/\A(0(\.[0-9]+)?|1(\.0+)?|\.[0-9]+)\z/) ? text.to_f : nil
+      if parsed.nil? || parsed < 0.0 || parsed > 1.0
+        warn.call("OTEL_TRACES_SAMPLER_ARG is not a ratio from 0 to 1; ignored (1.0)")
+      else
+        ratio = parsed
+      end
+    end
+    case name
+    when "always_on" then AlwaysOn
+    when "always_off" then AlwaysOff
+    when "traceidratio" then TraceIdRatio.new(ratio)
+    when "parentbased_always_on" then default
+    when "parentbased_always_off" then ParentBased.new(AlwaysOff)
+    when "parentbased_traceidratio" then ParentBased.new(TraceIdRatio.new(ratio))
+    else
+      warn.call("OTEL_TRACES_SAMPLER #{sampler.strip.inspect} is not supported (always_on, always_off, traceidratio, " +
+                "parentbased_always_on, parentbased_always_off, parentbased_traceidratio); ignored (parentbased_always_on)")
+      default
+    end
+  end
+
+  # :nodoc:
+  # The randomness of a trace id: its rightmost 7 bytes, a number below
+  # 2^56 (the specification's `R`, W3C Trace Context level 2's random
+  # part of the id).
+  def self.randomness(trace_id: Bytes) -> Int
+    n = trace_id.size
+    r = 0
+    (n - 7...n).each { |i| r = (r << 8) | trace_id[i] }
+    r
+  end
+
+  # :nodoc:
+  # The rejection threshold `T` of a ratio: a trace is kept when its
+  # randomness is at least `T` (`R >= T`), so 1.0 keeps every trace and
+  # 0.0 none.
+  def self.threshold(ratio: Float) -> Int
+    # (NaN compares false with everything: tested first, it keeps
+    # nothing, rather than raise FloatDomainError at each decision.)
+    return 1 << 56 if ratio.nan?
+    return 0 if ratio >= 1.0
+    return 1 << 56 if ratio <= 0.0
+    ((1.0 - ratio) * (1 << 56).to_f).round.to_i
+  end
+end

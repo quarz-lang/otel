@@ -1,0 +1,114 @@
+require "test"
+
+# The samplers of the OpenTelemetry SDK specification ("Sampling",
+# trace/sdk.md), and their configuration from OTEL_TRACES_SAMPLER and
+# OTEL_TRACES_SAMPLER_ARG (configuration/sdk-environment-variables.md).
+class SamplerTest < Test::Case
+  # A trace id whose rightmost 7 bytes are `low` (big-endian).
+  def id(low: Int) -> Bytes
+    b = Bytes::Builder.new
+    9.times { b << 0x5a }
+    6.downto(0) { |i| b << ((low >> (8 * i)) & 0xff) }
+    b.to_bytes
+  end
+
+  def test_always
+    t = id(12345)
+    assert_true(OTel::Sampler::AlwaysOn.sample?(t, nil))
+    assert_true(OTel::Sampler::AlwaysOn.sample?(t, false))
+    assert_false(OTel::Sampler::AlwaysOff.sample?(t, nil))
+    assert_false(OTel::Sampler::AlwaysOff.sample?(t, true))
+  end
+
+  # R >= T on the rightmost 7 bytes: the ends of the range, and the
+  # ratio's edges.
+  def test_ratio_threshold
+    half = OTel::Sampler::TraceIdRatio.new(0.5)
+    assert_false(half.sample?(id(0), nil))
+    assert_false(half.sample?(id((1 << 55) - 1), nil))
+    assert_true(half.sample?(id(1 << 55), nil))
+    assert_true(half.sample?(id((1 << 56) - 1), nil))
+    assert_true(OTel::Sampler::TraceIdRatio.new(1.0).sample?(id(0), nil))
+    assert_false(OTel::Sampler::TraceIdRatio.new(0.0).sample?(id((1 << 56) - 1), nil))
+    # A ratio out of range, given to the variant directly: above 1 keeps
+    # every trace, below 0 and NaN none (NaN no longer raises).
+    assert_true(OTel::Sampler::TraceIdRatio.new(2.0).sample?(id(0), nil))
+    assert_false(OTel::Sampler::TraceIdRatio.new(-1.0).sample?(id((1 << 56) - 1), nil))
+    assert_false(OTel::Sampler::TraceIdRatio.new(Float::NAN).sample?(id((1 << 56) - 1), nil))
+    assert_false(OTel::Sampler::ParentBased.new(OTel::Sampler::TraceIdRatio.new(Float::NAN)).sample?(id((1 << 56) - 1), nil))
+    # The parent's decision is ignored, as the specification requires.
+    assert_false(half.sample?(id(0), true))
+    # Only the rightmost 7 bytes count: the first nine do not.
+    other = Bytes.from_hex("ff" * 9) + id(0).slice(9, 7)
+    assert_false(half.sample?(other, nil))
+  end
+
+  # Deterministic for an id, close to the ratio over random ids, and a
+  # higher ratio keeps every trace a lower one keeps.
+  def test_ratio_over_random_ids
+    low = OTel::Sampler::TraceIdRatio.new(0.1)
+    high = OTel::Sampler::TraceIdRatio.new(0.25)
+    kept_low = 0
+    kept_high = 0
+    10_000.times do
+      t = Crypto.random_bytes(16)
+      l = low.sample?(t, nil)
+      h = high.sample?(t, nil)
+      assert_equal(l, low.sample?(t, nil))
+      assert_true(h, "a trace kept at 0.1 is kept at 0.25") if l
+      kept_low += 1 if l
+      kept_high += 1 if h
+    end
+    assert_true(kept_low > 800 && kept_low < 1200, kept_low.to_s)
+    assert_true(kept_high > 2200 && kept_high < 2800, kept_high.to_s)
+  end
+
+  def test_parent_based
+    s = OTel::Sampler::ParentBased.new(OTel::Sampler::AlwaysOff)
+    t = id((1 << 56) - 1)
+    assert_true(s.sample?(t, true))
+    assert_false(s.sample?(t, false))
+    assert_false(s.sample?(t, nil))
+    r = OTel::Sampler::ParentBased.new(OTel::Sampler::TraceIdRatio.new(0.5))
+    assert_true(r.sample?(id(0), true))
+    assert_false(r.sample?(id(0), nil))
+    assert_true(r.sample?(id(1 << 55), nil))
+  end
+
+  def parse(sampler: String?, arg: String? = nil) -> [String, Array[String]]
+    warnings = Atom[Array[String]].new([])
+    s = OTel::Sampler.parse(sampler, arg, ->(m: String) { warnings.update { |w| w + [m] }; nil })
+    [s.description, warnings.get]
+  end
+
+  def test_parse
+    assert_equal(["ParentBased{root=AlwaysOnSampler}", Array[String].new], parse(nil))
+    assert_equal(["ParentBased{root=AlwaysOnSampler}", Array[String].new], parse("  "))
+    assert_equal(["AlwaysOnSampler", Array[String].new], parse("always_on"))
+    assert_equal(["AlwaysOffSampler", Array[String].new], parse("ALWAYS_OFF"))
+    assert_equal(["TraceIdRatioBased{0.25}", Array[String].new], parse("traceidratio", "0.25"))
+    assert_equal(["TraceIdRatioBased{1.0}", Array[String].new], parse("traceidratio"))
+    assert_equal(["ParentBased{root=AlwaysOffSampler}", Array[String].new], parse("parentbased_always_off"))
+    assert_equal(["ParentBased{root=TraceIdRatioBased{0.5}}", Array[String].new], parse("ParentBased_TraceIdRatio", " 0.5 "))
+    # An unknown name: warned about, the default.
+    d, w = parse("parentbased_jaeger_remote")
+    assert_equal("ParentBased{root=AlwaysOnSampler}", d)
+    assert_equal(1, w.size)
+    assert_match(/not supported/, w[0])
+    d, w = parse("sometimes")
+    assert_equal("ParentBased{root=AlwaysOnSampler}", d)
+    assert_equal(1, w.size)
+    # An argument for a sampler that takes none: ignored, without a warning.
+    ["always_on", "always_off", "parentbased_always_on", "parentbased_always_off"].each do |n|
+      assert_equal(Array[String].new, parse(n, "x")[1], n)
+    end
+    assert_equal("ParentBased{root=TraceIdRatioBased{1.0}}", parse("parentbased_traceidratio", "x")[0])
+    # An argument that is not a ratio: warned about, 1.0.
+    ["1.5", "-0.1", "half", "", "1e-3"].each do |a|
+      d, w = parse("traceidratio", a)
+      assert_equal("TraceIdRatioBased{1.0}", d, a)
+      assert_equal(1, w.size, a)
+      assert_match(/OTEL_TRACES_SAMPLER_ARG/, w[0])
+    end
+  end
+end
