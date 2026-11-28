@@ -1,0 +1,168 @@
+# The batch span processor: finished spans go into a bounded queue
+# without waiting ([#add]), and a task of their own ([#run]) sends them
+# in batches through an [Exporter].
+#
+# - A full queue drops the span and counts it: the application's task
+#   never waits on the exporter.
+# - A batch is sent when it holds `max_batch` spans, or `delay` after its
+#   first span arrived, whichever comes first (an idle queue costs
+#   nothing: no timer runs while it is empty).
+# - An export that fails (see [Exporter]) drops its batch and counts its
+#   spans.
+# - The first drop of each kind is written once through `warn`; the
+#   counts are always readable ([#counts]).
+#
+# [#shutdown] closes the queue and waits, at most `grace`, for [#run] to
+# send what is left; what the grace does not cover is dropped and
+# counted. A span added after it is dropped and counted apart, with a
+# warning of its own.
+#
+# One [#run] at a time is expected. A second one would take spans from
+# the same queue (each span still goes to one of them, so none is sent
+# twice or lost), but the batches would be smaller, and [#shutdown]
+# returns when the first of them ends, not when both have.
+#
+# ```
+# batch = OTel::Batch.new(OTel::Exporter.new("http://localhost:4318/v1/traces"), [["service.name", "shop"]])
+# batch.counts.exported                # => 0
+# ```
+class Batch
+  include Shareable
+
+  # What the batch has done so far: spans sent, spans dropped because the
+  # queue was full, spans dropped with a failed export, spans added after
+  # [Batch#shutdown].
+  data Counts = (exported: Int, dropped_queue_full: Int, dropped_export_failed: Int, dropped_after_shutdown: Int)
+
+  @exporter: Exporter
+  @resource: Array[[String, OTLP::Value]]
+  @scope: String
+  @max_batch: Int
+  @delay: Duration
+  @warn: shareable (String) -> Void
+  @queue: Channel[OTLP::SpanData]
+  @counts: Atom[Counts]
+  @warned: Atom[Array[String]]
+  @deadline: Atom[Duration?]
+  @done: Channel[Bool]
+
+  # `resource` is the resource's attributes (`service.name` first);
+  # `scope` the instrumentation scope's name; `max_queue`, `max_batch`
+  # and `delay` are `OTEL_BSP_MAX_QUEUE_SIZE`,
+  # `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` and `OTEL_BSP_SCHEDULE_DELAY`.
+  def initialize(@exporter: Exporter, @resource: Array[[String, OTLP::Value]], @scope: String = "otel", *,
+                 max_queue: Int = 2048, @max_batch: Int = 512, @delay: Duration = 5.seconds,
+                 @warn: shareable (String) -> Void = ->(m: String) { STDERR.puts(m) })
+    raise ArgumentError.new("max_queue must be positive") if max_queue < 1
+    raise ArgumentError.new("max_batch must be positive") if @max_batch < 1
+    @queue = Channel[OTLP::SpanData].new(capacity: max_queue)
+    @counts = Atom[Counts].new(Counts.new(0, 0, 0, 0))
+    @warned = Atom[Array[String]].new([])
+    @deadline = Atom[Duration?].new(nil)
+    @done = Channel[Bool].new(capacity: 1)
+  end
+
+  # Queues a finished span: whether it was taken (false when the queue
+  # is full, or closed by [#shutdown]; the span is counted as dropped).
+  def add(span: OTLP::SpanData) -> Bool
+    taken = begin
+      @queue.try_send(span)
+    rescue Channel::Closed
+      @counts.update { |c| c.with(dropped_after_shutdown: c.dropped_after_shutdown + 1) }
+      warn_once("after shutdown", "otel: spans finished after the shutdown are dropped")
+      return false
+    end
+    unless taken
+      @counts.update { |c| c.with(dropped_queue_full: c.dropped_queue_full + 1) }
+      warn_once("queue full", "otel: the span queue is full; spans are being dropped")
+    end
+    taken
+  end
+
+  # The counts so far.
+  def counts -> Counts = @counts.value
+
+  # The batch task: sends batches until the queue is closed and empty.
+  # Run it in a task of its own (or through `Bezel.serve(also:)`).
+  def run -> Void
+    begin
+      while (first = @queue.receive?)
+        batch = [first]
+        started = Time.monotonic
+        while batch.size < @max_batch
+          left = @delay - (Time.monotonic - started)
+          break if left <= 0.ms
+          # nil when closed and empty: send what this batch holds.
+          got = begin
+            Task.timeout(left) { @queue.receive? }
+          rescue Task::Timeout
+            nil
+          end
+          if (g = got)
+            batch = batch.push(g)
+          else
+            break
+          end
+        end
+        begin
+          export_batch(batch)
+        rescue StandardError => e
+          # ([Exporter#export] does not raise; anything else, the encoder
+          # say, fails this batch and the task goes on. The class only.)
+          failed(batch.size, e.class.name)
+        end
+      end
+    ensure
+      @done.try_send(true)
+    end
+    nil
+  end
+
+  # Closes the queue (later spans are dropped and counted) and waits, at
+  # most `grace`, for [#run] to send what is left: its exports end by
+  # then, and the spans still queued at that point are dropped and
+  # counted. The counts when it returns.
+  #
+  # Without a running [#run], it waits the whole grace.
+  def shutdown(grace: Duration) -> Counts
+    @deadline.set(Time.monotonic + grace)
+    @queue.close
+    begin
+      Task.timeout(grace) { @done.receive }
+    rescue Task::Timeout
+      nil
+    end
+    counts
+  end
+
+  # :nodoc:
+  def export_batch(batch: Array[OTLP::SpanData]) -> Void
+    deadline = @deadline.value
+    if (d = deadline) && Time.monotonic >= d
+      failed(batch.size, "the shutdown's grace ran out")
+      return
+    end
+    result = @exporter.export(OTLP.encode(@resource, @scope, batch), deadline)
+    if result.sent
+      @counts.update { |c| c.with(exported: c.exported + batch.size) }
+    else
+      failed(batch.size, result.reason)
+    end
+  end
+
+  # :nodoc:
+  def failed(n: Int, reason: String) -> Void
+    @counts.update { |c| c.with(dropped_export_failed: c.dropped_export_failed + n) }
+    warn_once("export failed", "otel: an export failed (#{reason}); its spans were dropped")
+  end
+
+  # :nodoc:
+  def warn_once(kind: String, message: String) -> Void
+    first = false
+    @warned.update do |a|
+      first = !a.include?(kind)
+      first ? a.push(kind) : a
+    end
+    @warn.call(message) if first
+  end
+end
