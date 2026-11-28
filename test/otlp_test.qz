@@ -85,6 +85,17 @@ class OTLPTest < Test::Case
     assert_equal("service.name", doc["resourceSpans"][0]["resource"]["attributes"][0]["key"].as_s)
   end
 
+  # `intValue` is an int64: a Quarz Int is 64-bit (its overflow raises
+  # OverflowError; `Integer`, which holds any size, is not a Value), so
+  # its edges are written as they are.
+  def test_int_edges
+    span = OTel::OTLP::SpanData.new(bytes("0af7651916cd43dd8448eb211c80319c"), bytes("b7ad6b7169203331"), nil, "x",
+                                    OTel::OTLP::KIND_INTERNAL, 1, 2,
+                                    [["max", 9_223_372_036_854_775_807], ["min", -9_223_372_036_854_775_807 - 1]], [], false)
+    s = JSON.parse(OTel::OTLP.encode([], "otel", [span]))["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+    assert_equal(["9223372036854775807", "-9223372036854775808"], s["attributes"].as_a.map { |a| a["value"]["intValue"].as_s })
+  end
+
   # A span that succeeded has no status (unset is the default).
   def test_unset_status_is_left_out
     span = OTel::OTLP::SpanData.new(bytes("0af7651916cd43dd8448eb211c80319c"), bytes("b7ad6b7169203331"), nil,
