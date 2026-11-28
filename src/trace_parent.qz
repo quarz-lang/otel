@@ -1,0 +1,66 @@
+# A W3C Trace Context `traceparent` header (level 1): the trace id, the
+# parent's span id, and the flags (`sampled`). [parse?] reads one as the
+# specification says a receiver must; [to_s] writes version 00.
+#
+# ```
+# tp = OTel::TraceParent.parse?("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+# tp.nil?                     # => false
+# OTel::TraceParent.parse?("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01").to_s
+# # => "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+# OTel::TraceParent.parse?("not a header")   # => nil
+# ```
+data TraceParent(
+  # 16 bytes, never all zero.
+  trace_id: Bytes,
+  # 8 bytes, never all zero: the span that sent the request.
+  parent_id: Bytes,
+  # The trace flags as received, 0 to 255 (bit 0, `sampled`; the others
+  # kept for a reader, never written: see [to_s]).
+  flags: Int
+)
+  # The header's parts, checked: [ArgumentError] for a trace id that is
+  # not 16 bytes, a parent id that is not 8, an id of zeros, or flags
+  # outside 0..255; so that a value, made here, by [parse?] or by `with`,
+  # can only be written as a valid header.
+  def initialize(trace_id: Bytes, parent_id: Bytes, flags: Int)
+    raise ArgumentError.new("a trace id is 16 bytes, not #{trace_id.size}") unless trace_id.size == 16
+    raise ArgumentError.new("a parent id is 8 bytes, not #{parent_id.size}") unless parent_id.size == 8
+    raise ArgumentError.new("a trace id of zeros is invalid") if trace_id.to_a.all? { |b| b == 0 }
+    raise ArgumentError.new("a parent id of zeros is invalid") if parent_id.to_a.all? { |b| b == 0 }
+    raise ArgumentError.new("trace flags are 0 to 255, not #{flags}") unless flags >= 0 && flags <= 255
+    @trace_id = trace_id
+    @parent_id = parent_id
+    @flags = flags
+  end
+
+  # Whether the caller recorded the trace (flag 0x01).
+  def sampled? -> Bool = flags & 1 == 1
+
+  # The header, version 00, lowercase hex, with only the flag version 00
+  # defines: W3C Trace Context level 1, "Other Flags": "The behavior of
+  # other flags, such as (`00000100`) is not defined and is reserved for
+  # future use. Vendors MUST set those to zero."
+  def to_s -> String = "00-#{trace_id.hex}-#{parent_id.hex}-#{TraceParent.hex2(flags & 1)}"
+
+  # The header `text` as a receiver reads it, or nil when it is not one:
+  # nil for an unknown shape, uppercase hex, version `ff`, an all-zero
+  # trace or parent id, and for version 00 anything but exactly four
+  # fields. A later version is read by its first four fields, as the
+  # specification asks, whatever follows a `-`.
+  def self.parse?(text: String) -> TraceParent?
+    t = text.strip
+    m = t.match(/\A([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})(-.*)?\z/)
+    return nil if m.nil?
+    version = m[1] || ""
+    return nil if version == "ff"
+    # Version 00 is exactly 55 characters, nothing after the flags.
+    return nil if version == "00" && !m[5].nil?
+    trace = Bytes.from_hex(m[2] || "")
+    parent = Bytes.from_hex(m[3] || "")
+    return nil if trace.to_a.all? { |b| b == 0 } || parent.to_a.all? { |b| b == 0 }
+    TraceParent.new(trace, parent, (m[4] || "").to_i(16))
+  end
+
+  # :nodoc:
+  def self.hex2(n: Int) -> String = n.to_s(16).rjust(2, "0")
+end
