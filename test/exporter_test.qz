@@ -139,6 +139,72 @@ class ExporterTest < Test::Case
     assert_equal([0, 2, "connect"], [r.status, r.attempts, r.reason])
   end
 
+  # A redirect to another origin is not followed: the second server never
+  # sees the request, nor its headers.
+  def test_a_redirect_is_not_followed
+    collecting do |other|
+      to = other
+      server = HTTP::Server.new(HTTP.handler { |_| HTTP::Server::Response.redirect(to, 302) }, host: "127.0.0.1", port: 0)
+      Task.scope do |scope|
+        scope.spawn { server.serve }
+        begin
+          r = exporter("http://127.0.0.1:#{server.local_address.port}/v1/traces").export("{}")
+          assert_false(r.sent)
+          assert_equal([302, 1, "status 302"], [r.status, r.attempts, r.reason])
+        ensure
+          server.shutdown
+        end
+      end
+      assert_equal(0, @seen.value.size)
+    end
+  end
+
+  # A server that accepts and closes each connection at once.
+  def resetting(&: (String) -> Void) -> Void
+    listener = TCPServer.new("127.0.0.1", 0)
+    Task.scope do |scope|
+      scope.spawn do
+        begin
+          loop { listener.accept.close }
+        rescue IOError
+          nil
+        end
+        nil
+      end
+      begin
+        yield "http://127.0.0.1:#{listener.local_address.port}/v1/traces"
+      ensure
+        listener.close
+      end
+    end
+    nil
+  end
+
+  def test_a_reset_connection_is_retried_then_dropped
+    resetting do |url|
+      r = exporter(url, retries: 1).export("{}")
+      assert_false(r.sent)
+      assert_equal([0, 2, "protocol"], [r.status, r.attempts, r.reason])
+    end
+  end
+
+  # https against a plain server: the handshake fails, which is a result,
+  # not an exception.
+  def test_a_tls_failure_is_a_result
+    collecting do |url|
+      r = exporter(url.sub("http:", "https:"), retries: 0).export("{}")
+      assert_false(r.sent)
+      assert_equal([0, "connect"], [r.status, r.reason])
+    end
+  end
+
+  def test_a_malformed_endpoint_is_refused_when_made
+    ["", "localhost:4318", "ftp://h/v1/traces", "http:///v1/traces", "http://h:99999/", "/v1/traces"].each do |e|
+      err = assert_raise(ArgumentError) { OTel::Exporter.new(e) }
+      assert_false(!e.empty? && err.message.include?(e), e)
+    end
+  end
+
   def test_the_headers_values_never_show
     e = exporter("http://127.0.0.1:1/v1/traces")
     assert_false(e.inspect.include?("secret-value"))
@@ -162,7 +228,7 @@ class ExporterTest < Test::Case
         5.times { |i| assert_true(b.add(span(i))) }
         Task.sleep(1.second)
         counts = b.shutdown(5.seconds)
-        assert_equal(OTel::Batch::Counts.new(5, 0, 0), counts)
+        assert_equal(OTel::Batch::Counts.new(5, 0, 0, 0), counts)
       end
       assert_equal([["s0", "s1", "s2"], ["s3", "s4"]], @seen.value.map { |r| names(r.body) })
     end
@@ -180,9 +246,9 @@ class ExporterTest < Test::Case
         assert_true(Time.monotonic - started < 5.seconds)
       end
       assert_equal([["s1", "s2"]], @seen.value.map { |r| names(r.body) })
-      # Later spans are dropped and counted.
+      # Later spans are dropped and counted apart from a full queue's.
       assert_false(b.add(span(3)))
-      assert_equal(1, b.counts.dropped_queue_full)
+      assert_equal(OTel::Batch::Counts.new(2, 0, 0, 1), b.counts)
     end
   end
 
@@ -208,7 +274,7 @@ class ExporterTest < Test::Case
       Task.scope do |scope|
         scope.spawn { b.run }
         3.times { |i| b.add(span(i)) }
-        assert_equal(OTel::Batch::Counts.new(1, 0, 2), b.shutdown(5.seconds))
+        assert_equal(OTel::Batch::Counts.new(1, 0, 2, 0), b.shutdown(5.seconds))
       end
       assert_equal(["otel: an export failed (status 400); its spans were dropped"], warnings.value)
     end
@@ -229,7 +295,7 @@ class ExporterTest < Test::Case
         # The cut export is counted once the batch task sees it.
         @gate.send(1)
       end
-      assert_equal(OTel::Batch::Counts.new(0, 0, 1), b.counts)
+      assert_equal(OTel::Batch::Counts.new(0, 0, 1, 0), b.counts)
     end
   end
 end

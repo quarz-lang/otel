@@ -14,7 +14,13 @@
 #
 # [#shutdown] closes the queue and waits, at most `grace`, for [#run] to
 # send what is left; what the grace does not cover is dropped and
-# counted.
+# counted. A span added after it is dropped and counted apart, with a
+# warning of its own.
+#
+# One [#run] at a time is expected. A second one would take spans from
+# the same queue (each span still goes to one of them, so none is sent
+# twice or lost), but the batches would be smaller, and [#shutdown]
+# returns when the first of them ends, not when both have.
 #
 # ```
 # batch = OTel::Batch.new(OTel::Exporter.new("http://localhost:4318/v1/traces"), [["service.name", "shop"]])
@@ -24,8 +30,9 @@ class Batch
   include Shareable
 
   # What the batch has done so far: spans sent, spans dropped because the
-  # queue was full, spans dropped with a failed export.
-  data Counts = (exported: Int, dropped_queue_full: Int, dropped_export_failed: Int)
+  # queue was full, spans dropped with a failed export, spans added after
+  # [Batch#shutdown].
+  data Counts = (exported: Int, dropped_queue_full: Int, dropped_export_failed: Int, dropped_after_shutdown: Int)
 
   @exporter: Exporter
   @resource: Array[[String, OTLP::Value]]
@@ -49,7 +56,7 @@ class Batch
     raise ArgumentError.new("max_queue must be positive") if max_queue < 1
     raise ArgumentError.new("max_batch must be positive") if @max_batch < 1
     @queue = Channel[OTLP::SpanData].new(capacity: max_queue)
-    @counts = Atom[Counts].new(Counts.new(0, 0, 0))
+    @counts = Atom[Counts].new(Counts.new(0, 0, 0, 0))
     @warned = Atom[Array[String]].new([])
     @deadline = Atom[Duration?].new(nil)
     @done = Channel[Bool].new(capacity: 1)
@@ -61,7 +68,9 @@ class Batch
     taken = begin
       @queue.try_send(span)
     rescue Channel::Closed
-      false
+      @counts.update { |c| c.with(dropped_after_shutdown: c.dropped_after_shutdown + 1) }
+      warn_once("after shutdown", "otel: spans finished after the shutdown are dropped")
+      return false
     end
     unless taken
       @counts.update { |c| c.with(dropped_queue_full: c.dropped_queue_full + 1) }
@@ -95,7 +104,13 @@ class Batch
             break
           end
         end
-        export_batch(batch)
+        begin
+          export_batch(batch)
+        rescue StandardError => e
+          # ([Exporter#export] does not raise; anything else, the encoder
+          # say, fails this batch and the task goes on. The class only.)
+          failed(batch.size, e.class.name)
+        end
       end
     ensure
       @done.try_send(true)
