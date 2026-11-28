@@ -13,7 +13,10 @@ enum Sampler
   variant AlwaysOff
   # A trace when its id's randomness falls in the ratio (0.0 to 1.0):
   # deterministic for an id, and a higher ratio keeps every trace a
-  # lower one keeps.
+  # lower one keeps. A ratio above 1.0 keeps every trace, below 0.0 or
+  # NaN none (a variant cannot check its field where it is made: the
+  # decision gives each such ratio this meaning, the safe direction for
+  # NaN).
   variant TraceIdRatio(ratio: Float)
   # A span with a parent follows the parent's decision (sampled or not,
   # local or from `traceparent`); a root span asks `root`.
@@ -49,9 +52,11 @@ enum Sampler
   # (`sampler`, `arg`; nil when unset), as the specification's
   # environment variables say: the name in any case; an unknown name
   # (and the Jaeger remote samplers, not supported here) warned about
-  # and ignored, giving the default `parentbased_always_on`; an argument
-  # that is not a number from 0 to 1 warned about and ignored, giving
-  # the ratio 1.0. Each warning goes to `warn`.
+  # and ignored, giving the default `parentbased_always_on`. The
+  # argument is read only for the two ratio samplers, which take one: a
+  # value that is not a number from 0 to 1 is warned about and ignored,
+  # giving the ratio 1.0; for the others, which take none, it is ignored
+  # silently. Each warning goes to `warn`.
   #
   # ```
   # OTel::Sampler.parse(nil, nil).description           # => "ParentBased{root=AlwaysOnSampler}"
@@ -60,8 +65,9 @@ enum Sampler
   def self.parse(sampler: String?, arg: String?, warn: (String) -> Void = ->(m: String) { STDERR.puts "otel: #{m}"; nil }) -> Sampler
     default = ParentBased.new(AlwaysOn)
     return default if sampler.nil? || sampler.strip.empty?
+    name = sampler.strip.downcase
     ratio = 1.0
-    if (a = arg)
+    if (a = arg) && (name == "traceidratio" || name == "parentbased_traceidratio")
       text = a.strip
       parsed = text.match?(/\A(0(\.[0-9]+)?|1(\.0+)?|\.[0-9]+)\z/) ? text.to_f : nil
       if parsed.nil? || parsed < 0.0 || parsed > 1.0
@@ -70,7 +76,7 @@ enum Sampler
         ratio = parsed
       end
     end
-    case sampler.strip.downcase
+    case name
     when "always_on" then AlwaysOn
     when "always_off" then AlwaysOff
     when "traceidratio" then TraceIdRatio.new(ratio)
@@ -100,6 +106,9 @@ enum Sampler
   # randomness is at least `T` (`R >= T`), so 1.0 keeps every trace and
   # 0.0 none.
   def self.threshold(ratio: Float) -> Int
+    # (NaN compares false with everything: tested first, it keeps
+    # nothing, rather than raise FloatDomainError at each decision.)
+    return 1 << 56 if ratio.nan?
     return 0 if ratio >= 1.0
     return 1 << 56 if ratio <= 0.0
     ((1.0 - ratio) * (1 << 56).to_f).round.to_i

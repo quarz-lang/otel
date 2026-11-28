@@ -30,6 +30,12 @@ class SamplerTest < Test::Case
     assert_true(half.sample?(id((1 << 56) - 1), nil))
     assert_true(OTel::Sampler::TraceIdRatio.new(1.0).sample?(id(0), nil))
     assert_false(OTel::Sampler::TraceIdRatio.new(0.0).sample?(id((1 << 56) - 1), nil))
+    # A ratio out of range, given to the variant directly: above 1 keeps
+    # every trace, below 0 and NaN none (NaN no longer raises).
+    assert_true(OTel::Sampler::TraceIdRatio.new(2.0).sample?(id(0), nil))
+    assert_false(OTel::Sampler::TraceIdRatio.new(-1.0).sample?(id((1 << 56) - 1), nil))
+    assert_false(OTel::Sampler::TraceIdRatio.new(Float::NAN).sample?(id((1 << 56) - 1), nil))
+    assert_false(OTel::Sampler::ParentBased.new(OTel::Sampler::TraceIdRatio.new(Float::NAN)).sample?(id((1 << 56) - 1), nil))
     # The parent's decision is ignored, as the specification requires.
     assert_false(half.sample?(id(0), true))
     # Only the rightmost 7 bytes count: the first nine do not.
@@ -92,6 +98,11 @@ class SamplerTest < Test::Case
     d, w = parse("sometimes")
     assert_equal("ParentBased{root=AlwaysOnSampler}", d)
     assert_equal(1, w.size)
+    # An argument for a sampler that takes none: ignored, without a warning.
+    ["always_on", "always_off", "parentbased_always_on", "parentbased_always_off"].each do |n|
+      assert_equal(Array[String].new, parse(n, "x")[1], n)
+    end
+    assert_equal("ParentBased{root=TraceIdRatioBased{1.0}}", parse("parentbased_traceidratio", "x")[0])
     # An argument that is not a ratio: warned about, 1.0.
     ["1.5", "-0.1", "half", "", "1e-3"].each do |a|
       d, w = parse("traceidratio", a)
