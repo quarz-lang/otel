@@ -1,0 +1,6 @@
+[cog]
+name = "otel"
+version = "0.1.0"
+module = "OTel"
+documentation = "https://otel.api.quarz.dev"
+repository = "https://github.com/quarz-lang/otel"
