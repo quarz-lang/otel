@@ -1,0 +1,111 @@
+# The OTLP/HTTP JSON encoding of spans (`ExportTraceServiceRequest`), as
+# opentelemetry-proto's `docs/specification.md` ("JSON Protobuf Encoding")
+# defines it: proto3's JSON mapping with lowerCamelCase keys, the trace
+# and span ids as hex strings (OTLP's deviation from the mapping's
+# base64), enum fields as integers, and 64-bit integers (timestamps,
+# `intValue`) as decimal strings.
+#
+# ```
+# span = OTel::OTLP::SpanData.new(Bytes.from_hex("5b8efff798038103d269b633813fc60c"), Bytes.from_hex("eee19b7ec3c1b174"),
+#                                 nil, "GET /users/{id}", OTel::OTLP::KIND_SERVER, 1544712660000000000, 1544712661000000000,
+#                                 [["http.request.method", "GET"]], [], false)
+# OTel::OTLP.encode([["service.name", "shop"]], "otel", [span]).include?("\"kind\":2")   # => true
+# ```
+module OTLP
+  # A scalar attribute value.
+  type Scalar = String | Int | Float | Bool
+
+  # An attribute's value, as OTLP's `AnyValue` takes them: a scalar, or an
+  # array of them (an array's element type is not testable at run time, so
+  # each element is encoded by its own class: an `Array[Int]` is given as
+  # an `Array[Scalar]` of Ints).
+  type Value = Scalar | Array[Scalar]
+
+  # `SpanKind` (trace.proto): internal, server, client, producer,
+  # consumer; 0, unspecified, is never sent.
+  KIND_INTERNAL = 1
+  KIND_SERVER = 2
+  KIND_CLIENT = 3
+  KIND_PRODUCER = 4
+  KIND_CONSUMER = 5
+
+  # `Status.StatusCode`: a span that succeeded is left unset (0), as
+  # instrumentation should; an error is 2. OK (1) is not used.
+  STATUS_UNSET = 0
+  STATUS_ERROR = 2
+
+  # An event of a span: when (nanoseconds since the epoch), its name and
+  # attributes.
+  data EventData = (time_ns: Int, name: String, attributes: Array[[String, Value]])
+
+  # A finished span, as the exporter sends it: 16- and 8-byte ids, the
+  # parent's (nil for a root), the kind (`KIND_*`), the start and end in
+  # nanoseconds since the epoch, attributes, events, and whether it
+  # failed.
+  data SpanData = (trace_id: Bytes, span_id: Bytes, parent_id: Bytes?, name: String, kind: Int,
+                   start_ns: Int, end_ns: Int, attributes: Array[[String, Value]], events: Array[EventData], error: Bool)
+
+  # The request's JSON: one resource (its attributes, `service.name`
+  # first by custom), one scope named `scope` (no version: a cog's version
+  # is its Cog.toml's), and `spans`.
+  def self.encode(resource: Array[[String, Value]], scope: String, spans: Array[SpanData]) -> String
+    JSON.generate({"resourceSpans" => [{
+      "resource" => {"attributes" => OTLP.attributes(resource)},
+      "scopeSpans" => [{"scope" => {"name" => scope}, "spans" => spans.map { |s| OTLP.span(s) }}]
+    }]})
+  end
+
+  # :nodoc:
+  def self.span(s: SpanData) -> Hash[String, Object]
+    h: Hash[String, Object] = {"traceId" => s.trace_id.hex, "spanId" => s.span_id.hex}
+    if (p = s.parent_id)
+      h = h.put("parentSpanId", p.hex)
+    end
+    h = h.put("name", s.name).put("kind", s.kind)
+         .put("startTimeUnixNano", s.start_ns.to_s).put("endTimeUnixNano", s.end_ns.to_s)
+    h = h.put("attributes", OTLP.attributes(s.attributes)) unless s.attributes.empty?
+    unless s.events.empty?
+      h = h.put("events", s.events.map do |e|
+        ev: Hash[String, Object] = {"timeUnixNano" => e.time_ns.to_s, "name" => e.name}
+        e.attributes.empty? ? ev : ev.put("attributes", OTLP.attributes(e.attributes))
+      end)
+    end
+    # (Unset, the default, is left out, as proto3's JSON mapping allows
+    # for a field at its default.)
+    s.error ? h.put("status", {"code" => STATUS_ERROR}) : h
+  end
+
+  # :nodoc:
+  def self.attributes(attrs: Array[[String, Value]]) -> Array[Hash[String, Object]]
+    attrs.map { |kv| {"key" => kv[0], "value" => OTLP.value(kv[1])}.as(Hash[String, Object]) }
+  end
+
+  # :nodoc:
+  # An `AnyValue`: `stringValue`, `boolValue`, `intValue` (a decimal
+  # string: int64), `doubleValue` (a number, or proto3's "NaN",
+  # "Infinity", "-Infinity", which JSON has no number for), or
+  # `arrayValue` of them.
+  def self.value(v: Value) -> Hash[String, Object]
+    if (a = v.as?(Array[Scalar]))
+      return {"arrayValue" => {"values" => a.map { |x| OTLP.scalar(x) }}}
+    end
+    OTLP.scalar(v.as(Scalar))
+  end
+
+  # :nodoc:
+  def self.scalar(v: Scalar) -> Hash[String, Object]
+    case v
+    in String => s then {"stringValue" => s}
+    in Bool => b then {"boolValue" => b}
+    in Int => i then {"intValue" => i.to_s}
+    in Float => f then {"doubleValue" => OTLP.double(f)}
+    end
+  end
+
+  # :nodoc:
+  def self.double(f: Float) -> Object
+    return "NaN" if f.nan?
+    return (f > 0.0 ? "Infinity" : "-Infinity") if f.infinite?
+    f
+  end
+end
