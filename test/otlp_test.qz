@@ -1,0 +1,108 @@
+require "test"
+
+# The OTLP/HTTP JSON encoding, compared with opentelemetry-proto's own
+# example (test/fixtures/otlp/trace.json, copied unmodified: see the
+# README there) rather than with our own reading of it.
+class OTLPTest < Test::Case
+  def bytes(hex: String) -> Bytes = Bytes.from_hex(hex.downcase)
+
+  # The example's span, built from its values: the same document, up to
+  # what the specification leaves open (ids' case) and what this cog does
+  # not send (the scope's version and attributes).
+  def test_the_specifications_example
+    fixture = JSON.parse(File.read("test/fixtures/otlp/trace.json"))
+    span = OTel::OTLP::SpanData.new(bytes("5B8EFFF798038103D269B633813FC60C"), bytes("EEE19B7EC3C1B174"), bytes("EEE19B7EC3C1B173"),
+                                    "I'm a server span", OTel::OTLP::KIND_SERVER, 1544712660000000000, 1544712661000000000,
+                                    [["my.span.attr", "some value"]], [], false)
+    ours = JSON.parse(OTel::OTLP.encode([["service.name", "my.service"]], "my.library", [span]))
+    assert_equal(OTLPTest.normalized(fixture), OTLPTest.normalized(ours))
+  end
+
+  # The fixture and our document alike, as text to compare: object keys
+  # sorted, ids lowercased ("case-insensitive
+  # hex-encoded strings", the specification's JSON section), the scope's
+  # `version` and `attributes` dropped (optional; this cog sends a name).
+  def self.normalized(doc: JSON::Value) -> String
+    text = JSON.generate(doc)
+    text = text.gsub(/"(traceId|spanId|parentSpanId)":"([0-9A-Fa-f]+)"/) { |m| m.downcase.sub("traceid", "traceId").sub("parentspanid", "parentSpanId").sub("spanid", "spanId") }
+    JSON.generate(OTLPTest.without_scope_extras(JSON.parse(text)))
+  end
+
+  def self.without_scope_extras(v: JSON::Value) -> JSON::Value
+    case v
+    in JSON::Value::Object(members:)
+      out: Hash[String, JSON::Value] = {}
+      # (Keys in sorted order: a JSON object's members have none.)
+      members.keys.sort.each do |k|
+        x = members[k]
+        if k == "scope"
+          name = x["name"]?
+          out = out.put(k, JSON::Value::Object.new(name ? {"name" => name} : Hash[String, JSON::Value].new))
+        else
+          out = out.put(k, OTLPTest.without_scope_extras(x))
+        end
+      end
+      JSON::Value::Object.new(out)
+    in JSON::Value::Array(items:) then JSON::Value::Array.new(items.map { |x| OTLPTest.without_scope_extras(x) })
+    else v
+    end
+  end
+
+  def test_values_events_status_and_a_root
+    span = OTel::OTLP::SpanData.new(bytes("0af7651916cd43dd8448eb211c80319c"), bytes("b7ad6b7169203331"), nil,
+                                    "pg.query", OTel::OTLP::KIND_CLIENT, 1, 2,
+                                    [["s", "x"], ["b", true], ["i", -42], ["big", 9_007_199_254_740_993], ["f", 1.5],
+                                     ["nan", Float::NAN], ["inf", Float::INFINITY], ["ninf", -Float::INFINITY],
+                                     ["strs", ["a", "b"]], ["ints", [1, 2]]],
+                                    [OTel::OTLP::EventData.new(3, "bezel.action", [["code.function.name", "Users#show"]]),
+                                     OTel::OTLP::EventData.new(4, "bare", [])], true)
+    text = OTel::OTLP.encode([["service.name", "shop"]], "otel", [span])
+    doc = JSON.parse(text)
+    s = doc["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+    # A root has no parentSpanId; ids are lowercase hex.
+    assert_nil(s["parentSpanId"]?)
+    assert_equal("0af7651916cd43dd8448eb211c80319c", s["traceId"].as_s)
+    assert_equal(3, s["kind"].as_i)
+    # 64-bit integers as decimal strings, timestamps included.
+    assert_equal("1", s["startTimeUnixNano"].as_s)
+    attrs: Hash[String, JSON::Value] = {}
+    s["attributes"].as_a.each { |a| attrs = attrs.put(a["key"].as_s, a["value"]) }
+    assert_equal("x", attrs["s"]["stringValue"].as_s)
+    assert_true(attrs["b"]["boolValue"].as_bool)
+    assert_equal("-42", attrs["i"]["intValue"].as_s)
+    assert_equal("9007199254740993", attrs["big"]["intValue"].as_s)
+    assert_equal(1.5, attrs["f"]["doubleValue"].as_f)
+    assert_equal(["NaN", "Infinity", "-Infinity"], ["nan", "inf", "ninf"].map { |k| attrs[k]["doubleValue"].as_s })
+    assert_equal(["a", "b"], attrs["strs"]["arrayValue"]["values"].as_a.map { |x| x["stringValue"].as_s })
+    assert_equal(["1", "2"], attrs["ints"]["arrayValue"]["values"].as_a.map { |x| x["intValue"].as_s })
+    # Events, one without attributes; an error's status code 2.
+    assert_equal(["bezel.action", "bare"], s["events"].as_a.map { |e| e["name"].as_s })
+    assert_equal("3", s["events"][0]["timeUnixNano"].as_s)
+    assert_nil(s["events"][1]["attributes"]?)
+    assert_equal(2, s["status"]["code"].as_i)
+    # The scope is a name; the resource's attributes come first.
+    assert_equal("{\"name\":\"otel\"}", JSON.generate(doc["resourceSpans"][0]["scopeSpans"][0]["scope"]))
+    assert_equal("service.name", doc["resourceSpans"][0]["resource"]["attributes"][0]["key"].as_s)
+  end
+
+  # `intValue` is an int64: a Quarz Int is 64-bit (its overflow raises
+  # OverflowError; `Integer`, which holds any size, is not a Value), so
+  # its edges are written as they are.
+  def test_int_edges
+    span = OTel::OTLP::SpanData.new(bytes("0af7651916cd43dd8448eb211c80319c"), bytes("b7ad6b7169203331"), nil, "x",
+                                    OTel::OTLP::KIND_INTERNAL, 1, 2,
+                                    [["max", 9_223_372_036_854_775_807], ["min", -9_223_372_036_854_775_807 - 1]], [], false)
+    s = JSON.parse(OTel::OTLP.encode([], "otel", [span]))["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+    assert_equal(["9223372036854775807", "-9223372036854775808"], s["attributes"].as_a.map { |a| a["value"]["intValue"].as_s })
+  end
+
+  # A span that succeeded has no status (unset is the default).
+  def test_unset_status_is_left_out
+    span = OTel::OTLP::SpanData.new(bytes("0af7651916cd43dd8448eb211c80319c"), bytes("b7ad6b7169203331"), nil,
+                                    "x", OTel::OTLP::KIND_INTERNAL, 1, 2, [], [], false)
+    s = JSON.parse(OTel::OTLP.encode([], "otel", [span]))["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+    assert_nil(s["status"]?)
+    assert_nil(s["attributes"]?)
+    assert_nil(s["events"]?)
+  end
+end
