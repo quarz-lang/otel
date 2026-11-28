@@ -1,0 +1,51 @@
+require "test"
+
+# W3C Trace Context level 1, traceparent: the specification's examples
+# and the receiver rules its test suite checks.
+class TraceParentTest < Test::Case
+  def parse(text: String) -> OTel::TraceParent? = OTel::TraceParent.parse?(text)
+
+  def test_the_specifications_example
+    tp = parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").as(OTel::TraceParent)
+    assert_equal("4bf92f3577b34da6a3ce929d0e0e4736", tp.trace_id.hex)
+    assert_equal("00f067aa0ba902b7", tp.parent_id.hex)
+    assert_true(tp.sampled?)
+    assert_equal("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", tp.to_s)
+    assert_false(parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00").as(OTel::TraceParent).sampled?)
+  end
+
+  def test_refused
+    [
+      "",
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7",          # three fields
+      "00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01",       # uppercase
+      "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",       # version ff
+      "00-00000000000000000000000000000000-00f067aa0ba902b7-01",       # zero trace id
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",       # zero parent id
+      "00-4bf92f3577b34da6a3ce929d0e0e473-00f067aa0ba902b7-01",        # short trace id
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b-01",        # short parent id
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-1",        # short flags
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra", # 00 with more
+      "0-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",        # short version
+      "00_4bf92f3577b34da6a3ce929d0e0e4736_00f067aa0ba902b7_01",       # other separator
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0g"        # not hex
+    ].each do |t|
+      assert_nil(parse(t), t)
+    end
+  end
+
+  # A later version is read by its first four fields; its flags' other
+  # bits are kept.
+  def test_a_later_version
+    tp = parse("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-what-the-future-holds").as(OTel::TraceParent)
+    assert_true(tp.sampled?)
+    assert_equal(3, tp.flags)
+    # Written back as version 00.
+    assert_equal("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03", tp.to_s)
+    assert_nil(parse("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03what"))
+  end
+
+  def test_surrounding_whitespace
+    assert_false(parse("  00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 ").nil?)
+  end
+end
