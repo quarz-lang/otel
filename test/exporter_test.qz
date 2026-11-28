@@ -1,0 +1,235 @@
+require "http"
+require "test"
+
+# The exporter and the batch processor against a stand-in collector: an
+# HTTP::Server on a free port that records each request to /v1/traces
+# and answers with the statuses a test lines up.
+# A request the stand-in saw: its path, content type, `x-key` header, body.
+data Seen = (path: String, type: String, key: String, body: String)
+
+class ExporterTest < Test::Case
+  @seen: Atom[Array[Seen]] = Atom[Array[Seen]].new([])
+  # The statuses to answer with, first first; 200 once they run out.
+  @replies: Atom[Array[[Int, String]]] = Atom[Array[[Int, String]]].new([])
+  # Holds a request until the test sends a value (for the shutdown's grace).
+  @gate: Channel[Int] = Channel[Int].new(capacity: 8)
+  @hold: Atom[Bool] = Atom.new(false)
+
+  def handler -> HTTP::Handler
+    seen = @seen
+    replies = @replies
+    gate = @gate
+    hold = @hold
+    HTTP.handler do |req|
+      body = req.body.read
+      seen.update { |a| a.push(Seen.new(req.path, req.headers["content-type"] || "-", req.headers["x-key"] || "-", body)) }
+      gate.receive if hold.value
+      reply: [Int, String] = [200, ""]
+      replies.update do |a|
+        if a.empty?
+          reply = [200, ""]
+          a
+        else
+          reply = a[0]
+          a[1..]
+        end
+      end
+      res = HTTP::Server::Response.text("{}", reply[0])
+      reply[1].empty? ? res : res.with(headers: res.headers.put("retry-after", reply[1]))
+    end
+  end
+
+  def collecting(&: (String) -> Void) -> Void
+    server = HTTP::Server.new(handler, host: "127.0.0.1", port: 0)
+    Task.scope do |scope|
+      scope.spawn { server.serve }
+      begin
+        yield "http://127.0.0.1:#{server.local_address.port}/v1/traces"
+      ensure
+        8.times { @gate.try_send(1) }
+        server.shutdown
+      end
+    end
+    nil
+  end
+
+  def span(n: Int) -> OTel::OTLP::SpanData
+    OTel::OTLP::SpanData.new(Bytes.from_hex("0af7651916cd43dd8448eb211c80319c"), Bytes.from_hex("b7ad6b71692033%02x" % n), nil,
+                             "s#{n}", OTel::OTLP::KIND_INTERNAL, 1, 2, [], [], false)
+  end
+
+  def exporter(url: String, retries: Int = 3, timeout: Duration = 10.seconds) -> OTel::Exporter
+    OTel::Exporter.new(url, {"x-key" => "secret-value"}, timeout: timeout, retries: retries, backoff: 1.ms)
+  end
+
+  def names(body: String) -> Array[String]
+    JSON.parse(body)["resourceSpans"][0]["scopeSpans"][0]["spans"].as_a.map { |s| s["name"].as_s }
+  end
+
+  def test_an_export_is_a_json_post_with_the_headers
+    collecting do |url|
+      r = exporter(url).export(OTel::OTLP.encode([["service.name", "shop"]], "otel", [span(1)]))
+      assert_true(r.sent)
+      assert_equal(1, r.attempts)
+      seen = @seen.value
+      assert_equal(1, seen.size)
+      assert_equal("/v1/traces", seen[0].path)
+      assert_equal("application/json", seen[0].type)
+      assert_equal("secret-value", seen[0].key)
+      assert_equal(["s1"], names(seen[0].body))
+    end
+  end
+
+  def test_retryable_statuses_are_retried
+    collecting do |url|
+      @replies.set([[503, ""], [429, "0"], [502, ""]])
+      r = exporter(url).export("{}")
+      assert_true(r.sent)
+      assert_equal(4, r.attempts)
+      assert_equal(4, @seen.value.size)
+    end
+  end
+
+  def test_retries_run_out
+    collecting do |url|
+      @replies.set([[503, ""], [503, ""], [503, ""]])
+      r = exporter(url, retries: 2).export("{}")
+      assert_false(r.sent)
+      assert_equal(503, r.status)
+      assert_equal(3, r.attempts)
+      assert_equal("status 503", r.reason)
+    end
+  end
+
+  def test_other_statuses_are_not_retried
+    collecting do |url|
+      @replies.set([[400, ""]])
+      r = exporter(url).export("{}")
+      assert_false(r.sent)
+      assert_equal([400, 1], [r.status, r.attempts])
+      assert_equal(1, @seen.value.size)
+    end
+  end
+
+  # A Retry-After longer than what is left of the timeout ends the export
+  # at once rather than wait past it.
+  def test_a_retry_after_past_the_timeout_drops
+    collecting do |url|
+      @replies.set([[503, "120"]])
+      r = exporter(url, timeout: 2.seconds).export("{}")
+      assert_false(r.sent)
+      assert_equal(1, r.attempts)
+    end
+  end
+
+  def test_retry_after
+    assert_equal(3.seconds, OTel::Exporter.retry_after(" 3 "))
+    assert_nil(OTel::Exporter.retry_after("Wed, 21 Oct 2015 07:28:00 GMT"))
+    assert_nil(OTel::Exporter.retry_after("-1"))
+    assert_nil(OTel::Exporter.retry_after(nil))
+  end
+
+  def test_a_refused_connection_is_retried_then_dropped
+    # A port nothing listens on: a server's, shut down.
+    server = HTTP::Server.new(handler, host: "127.0.0.1", port: 0)
+    port = server.local_address.port
+    server.shutdown
+    r = exporter("http://127.0.0.1:#{port}/v1/traces", retries: 1).export("{}")
+    assert_false(r.sent)
+    assert_equal([0, 2, "connect"], [r.status, r.attempts, r.reason])
+  end
+
+  def test_the_headers_values_never_show
+    e = exporter("http://127.0.0.1:1/v1/traces")
+    assert_false(e.inspect.include?("secret-value"))
+    assert_true(e.inspect.include?("x-key"))
+    assert_false("#{e}".include?("secret-value"))
+  end
+
+  def batch(url: String, max_queue: Int = 2048, max_batch: Int = 512, delay: Duration = 5.seconds,
+            warnings: Atom[Array[String]] = Atom[Array[String]].new([])) -> OTel::Batch
+    OTel::Batch.new(exporter(url, retries: 0), [["service.name", "shop"]], max_queue: max_queue, max_batch: max_batch,
+                    delay: delay, warn: ->(m: String) { warnings.update { |a| a.push(m) }; nil })
+  end
+
+  # A full batch is sent at once; the rest after the delay; shutdown
+  # sends what is left and returns the counts.
+  def test_batches_by_size_and_by_delay
+    collecting do |url|
+      b = batch(url, max_batch: 3, delay: 200.ms)
+      Task.scope do |scope|
+        scope.spawn { b.run }
+        5.times { |i| assert_true(b.add(span(i))) }
+        Task.sleep(1.second)
+        counts = b.shutdown(5.seconds)
+        assert_equal(OTel::Batch::Counts.new(5, 0, 0), counts)
+      end
+      assert_equal([["s0", "s1", "s2"], ["s3", "s4"]], @seen.value.map { |r| names(r.body) })
+    end
+  end
+
+  def test_shutdown_flushes_without_waiting_for_the_delay
+    collecting do |url|
+      b = batch(url, delay: 60.seconds)
+      Task.scope do |scope|
+        scope.spawn { b.run }
+        b.add(span(1))
+        b.add(span(2))
+        started = Time.monotonic
+        assert_equal(2, b.shutdown(5.seconds).exported)
+        assert_true(Time.monotonic - started < 5.seconds)
+      end
+      assert_equal([["s1", "s2"]], @seen.value.map { |r| names(r.body) })
+      # Later spans are dropped and counted.
+      assert_false(b.add(span(3)))
+      assert_equal(1, b.counts.dropped_queue_full)
+    end
+  end
+
+  # With no task running the batch, the queue fills: the next span is
+  # dropped without waiting, counted, and warned about once.
+  def test_a_full_queue_drops_and_counts
+    warnings = Atom[Array[String]].new([])
+    b = batch("http://127.0.0.1:1/v1/traces", max_queue: 2, warnings: warnings)
+    assert_true(b.add(span(1)))
+    assert_true(b.add(span(2)))
+    assert_false(b.add(span(3)))
+    assert_false(b.add(span(4)))
+    assert_equal(2, b.counts.dropped_queue_full)
+    assert_equal(1, warnings.value.size)
+    assert_true(warnings.value[0].include?("queue is full"))
+  end
+
+  def test_a_failed_export_drops_its_batch
+    collecting do |url|
+      warnings = Atom[Array[String]].new([])
+      @replies.set([[400, ""]])
+      b = batch(url, max_batch: 2, warnings: warnings)
+      Task.scope do |scope|
+        scope.spawn { b.run }
+        3.times { |i| b.add(span(i)) }
+        assert_equal(OTel::Batch::Counts.new(1, 0, 2), b.shutdown(5.seconds))
+      end
+      assert_equal(["otel: an export failed (status 400); its spans were dropped"], warnings.value)
+    end
+  end
+
+  # An export still running when the grace ends is cut there, and its
+  # spans are counted as dropped.
+  def test_the_grace_bounds_the_flush
+    collecting do |url|
+      @hold.set(true)
+      b = batch(url)
+      Task.scope do |scope|
+        scope.spawn { b.run }
+        b.add(span(1))
+        started = Time.monotonic
+        b.shutdown(300.ms)
+        assert_true(Time.monotonic - started < 3.seconds)
+        # The cut export is counted once the batch task sees it.
+        @gate.send(1)
+      end
+      assert_equal(OTel::Batch::Counts.new(0, 0, 1), b.counts)
+    end
+  end
+end

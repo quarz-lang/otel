@@ -1,0 +1,102 @@
+require "http"
+
+# Sends encoded batches to an OTLP/HTTP endpoint (`…/v1/traces`) as
+# `application/json`, retrying what the specification calls retryable
+# (429, 502, 503, 504, and a connection that failed or timed out) with
+# exponential backoff within the export timeout, and honouring a
+# `Retry-After` given in seconds. Anything else is not retried: the
+# batch is dropped, and the result says why.
+#
+# The headers (`OTEL_EXPORTER_OTLP_HEADERS`: an API key, often) are never
+# shown: [#inspect] names them without their values, and no result
+# carries them.
+class Exporter
+  include Shareable
+
+  # How an export ended: `sent` (a 2xx), or dropped with the last status
+  # (0 when no response came) and a short reason, after `attempts` tries.
+  data Result = (sent: Bool, status: Int, attempts: Int, reason: String)
+
+  # The statuses retried (the specification's "retryable" list for
+  # OTLP/HTTP).
+  RETRYABLE = [429, 502, 503, 504]
+
+  @endpoint: String
+  @headers: Hash[String, String]
+  @timeout: Duration
+  @retries: Int
+  @backoff: Duration
+  @client: HTTP::Client
+
+  # `endpoint` is the full URL (`http://localhost:4318/v1/traces`);
+  # `timeout` bounds one export with its retries; `retries` is how many
+  # times a retryable failure is tried again, waiting `backoff`, then
+  # twice that, and so on (or what `Retry-After` asks, when it fits).
+  def initialize(@endpoint: String, @headers: Hash[String, String] = {}, *, @timeout: Duration = 10.seconds,
+                 @retries: Int = 3, @backoff: Duration = 1.second, client: HTTP::Client? = nil)
+    @client = client || HTTP::Client.new(timeout: @timeout, max_body_bytes: 1_048_576)
+  end
+
+  # The endpoint and the headers' names, never their values.
+  def inspect -> String
+    names = @headers.keys.sort.join(", ")
+    "#<OTel::Exporter #{@endpoint} headers: [#{names}]>"
+  end
+
+  def to_s -> String = inspect
+
+  # POSTs `body` (an OTLP JSON request), within the timeout, given as a
+  # deadline on [Time.monotonic] (`deadline`, when a shutdown's grace is
+  # shorter, else now plus the timeout).
+  def export(body: String, deadline: Duration? = nil) -> Result
+    limit = Time.monotonic + @timeout
+    if (d = deadline) && d < limit
+      limit = d
+    end
+    wait = @backoff
+    attempt = 0
+    loop do
+      attempt += 1
+      left = limit - Time.monotonic
+      return Result.new(false, 0, attempt - 1, "deadline") if left <= 0.ms
+      status = 0
+      after: Duration? = nil
+      reason = ""
+      begin
+        res = Task.timeout(left) do
+          @client.post(@endpoint, body: body, content_type: "application/json", headers: @headers)
+        end
+        status = res.status
+        # (The body is read and dropped: a collector's partial-success
+        # message is not acted on, and the connection is kept.)
+        res.body.drain(65_536)
+        return Result.new(true, status, attempt, "") if status >= 200 && status < 300
+        reason = "status #{status}"
+        after = Exporter.retry_after(res.headers["retry-after"])
+        return Result.new(false, status, attempt, reason) unless RETRYABLE.include?(status)
+      rescue Task::Timeout
+        reason = "timeout"
+      rescue HTTP::Client::TimeoutError
+        reason = "timeout"
+      rescue HTTP::Client::ConnectError
+        reason = "connect"
+      rescue HTTP::Client::ProtocolError
+        reason = "protocol"
+      end
+      return Result.new(false, status, attempt, reason) if attempt > @retries
+      pause = after || wait
+      return Result.new(false, status, attempt, reason) if Time.monotonic + pause >= limit
+      Task.sleep(pause)
+      wait = wait * 2
+    end
+  end
+
+  # :nodoc:
+  # A `Retry-After` in seconds (the HTTP-date form is not followed: nil,
+  # and the backoff applies).
+  def self.retry_after(value: String?) -> Duration?
+    v = value&.strip
+    return nil if v.nil? || !v.match?(/\A[0-9]{1,6}\z/)
+    v.to_i.seconds
+  end
+end
