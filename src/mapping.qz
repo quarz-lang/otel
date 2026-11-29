@@ -18,7 +18,8 @@ module Mapping
   # comes from, and how (`:as_is`; `:http_version`, `HTTP/1.1` → `1.1`;
   # `:positive`, only when above 0; `:extended_only`, only when the
   # payload's `protocol` is `extended`; `:url_full`, the client's
-  # `scheme://host:port/path`; `:function`, `controller#action`).
+  # `scheme://host[:port]/path`, the port only when not the scheme's
+  # default, an IPv6 host in brackets).
   data Attr = (convention: String, key: String, how: Symbol)
 
   # A row: the attributes every span of the operation has, and those it
@@ -133,8 +134,15 @@ module Mapping
     when :extended_only
       attrs["protocol"]?.to_s == "extended" ? v : nil
     when :url_full
-      port = attrs["port"]?
-      "#{attrs["scheme"]?}://#{attrs["host"]?}#{port ? ":#{port}" : ""}#{v}"
+      # (The port only when it is not the scheme's default, as the URL was
+      # written; an IPv6 host, which `URI#host` gives without them, in
+      # brackets.)
+      scheme = attrs["scheme"]?.to_s
+      host = attrs["host"]?.to_s
+      host = "[#{host}]" if host.include?(":")
+      port = attrs["port"]?.as?(Int)
+      default = (scheme == "http" && port == 80) || (scheme == "https" && port == 443)
+      "#{scheme}://#{host}#{port && !default ? ":#{port}" : ""}#{v}"
     else
       v
     end

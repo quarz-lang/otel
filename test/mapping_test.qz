@@ -39,6 +39,15 @@ class MappingTest < Test::Case
     assert_equal(["http.request.method", "server.address", "server.port", "url.full", "http.response.status_code",
                   "http.request.resend_count"], names(out))
     assert_equal("https://api.example:8443/v1/x", value(out, "url.full"))
+    # The scheme's default port is left out, as the URL was written.
+    default = HTTP::Client::RequestEvent.new("GET", "https", "example.com", 443, "/p", 200, 0).attributes
+    assert_equal("https://example.com/p", value(OTel::Mapping.attributes("http.client.request", default), "url.full"))
+    plain = HTTP::Client::RequestEvent.new("GET", "http", "example.com", 80, "/", 200, 0).attributes
+    assert_equal("http://example.com/", value(OTel::Mapping.attributes("http.client.request", plain), "url.full"))
+    # An IPv6 host comes without brackets from URI#host: put back.
+    v6 = HTTP::Client::RequestEvent.of(HTTP::Client::Request.get("http://[::1]:8080/a"), 200, 0).attributes
+    assert_equal("::1", v6["host"].to_s)
+    assert_equal("http://[::1]:8080/a", value(OTel::Mapping.attributes("http.client.request", v6), "url.full"))
     first = HTTP::Client::RequestEvent.new("GET", "http", "h", 80, "/", 200, 0).attributes
     assert_false(names(OTel::Mapping.attributes("http.client.request", first)).include?("http.request.resend_count"))
     assert_equal("POST", OTel::Mapping.span_name("http.client.request", p, nil))

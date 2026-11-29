@@ -151,8 +151,10 @@ class Subscriber
   end
 
   # A subscriber made from the `OTEL_*` variables of `env` (the
-  # specification's names), each overridden by the keyword of the same
-  # meaning when given; nil when `OTEL_SDK_DISABLED` is `true`.
+  # specification's names); nil when `OTEL_SDK_DISABLED` is `true`. The
+  # keywords `service_name`, `endpoint`, `headers` and `sampler`, when
+  # given, take the place of their variables; the timeout and the batch's
+  # sizes and delay come from the environment or their defaults.
   #
   # - `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` (`k=v,k=v`,
   #   percent-decoded);
