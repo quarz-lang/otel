@@ -1,0 +1,67 @@
+# W3C Trace Context's `tracestate` header (level 1, §3.3), as the
+# subscriber carries it: unchanged from a parent to its children, within
+# the specification's limits.
+#
+# - A header that does not parse (a key or a value outside the grammar,
+#   a key twice, more than 32 members) is dropped whole, as the
+#   processing model allows ("the vendor MAY discard the entire
+#   header").
+# - One over 512 characters is truncated by whole entries, as the limits
+#   say: entries longer than 128 characters first, then from the end,
+#   until it fits.
+# - Empty members (and the spaces around members) are dropped; nothing
+#   else is changed, the order included.
+#
+# ```
+# OTel::TraceState.normalize?("rojo=00f067aa0ba902b7, congo=t61rcWkgMzE")   # => "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE"
+# OTel::TraceState.normalize?("Bad=1")                                      # => nil
+# ```
+module TraceState
+  # Members a header may have.
+  MAX_MEMBERS = 32
+
+  # Characters a carried header may have, commas included.
+  MAX_LENGTH = 512
+
+  # The longest member kept first when a header is truncated.
+  LONG_MEMBER = 128
+
+  KEY = /\A([a-z][a-z0-9_\-*\/]{0,255}|[a-z0-9][a-z0-9_\-*\/]{0,240}@[a-z][a-z0-9_\-*\/]{0,13})\z/
+  VALUE = /\A[\x20-\x2b\x2d-\x3c\x3e-\x7e]{0,255}[\x21-\x2b\x2d-\x3c\x3e-\x7e]\z/
+
+  # The header as carried, or nil when it is empty or does not parse.
+  def self.normalize?(text: String?) -> String?
+    t = text
+    return nil if t.nil?
+    members: Array[String] = []
+    keys: Array[String] = []
+    t.split(",").each do |raw|
+      m = raw.strip
+      next if m.empty?
+      # (The bound first: the header is the network's, and a long list of
+      # short members is refused before any work per member, the
+      # duplicate-key scan included.)
+      return nil if members.size == MAX_MEMBERS
+      k, sep, v = m.partition("=")
+      return nil if sep.empty? || !k.match?(KEY) || !v.match?(VALUE) || keys.include?(k)
+      keys = keys.push(k)
+      members = members.push(m)
+    end
+    return nil if members.empty?
+    kept = TraceState.truncate(members)
+    kept.empty? ? nil : kept.join(",")
+  end
+
+  # :nodoc:
+  def self.truncate(members: Array[String]) -> Array[String]
+    out = members
+    out = out.reject { |m| m.size > LONG_MEMBER } if TraceState.length(out) > MAX_LENGTH
+    while TraceState.length(out) > MAX_LENGTH
+      out = out[0...(out.size - 1)]
+    end
+    out
+  end
+
+  # :nodoc:
+  def self.length(members: Array[String]) -> Int = members.empty? ? 0 : members.sum(&:size) + members.size - 1
+end

@@ -17,7 +17,8 @@ module Mapping
   # One attribute of a row: the convention's name, the payload's key it
   # comes from, and how (`:as_is`; `:http_version`, `HTTP/1.1` → `1.1`;
   # `:positive`, only when above 0; `:extended_only`, only when the
-  # payload's `protocol` is `extended`; `:url_full`, the client's
+  # payload's `protocol` is `extended`, or always when the subscriber
+  # was made with `simple_statements: true`; `:url_full`, the client's
   # `scheme://host[:port]/path`, the port only when not the scheme's
   # default, an IPv6 host in brackets).
   data Attr = (convention: String, key: String, how: Symbol)
@@ -93,9 +94,9 @@ module Mapping
 
   # The exported attributes of operation `name` given its payload's
   # attributes.
-  def self.attributes(name: String, attrs: Hash[String, Trace::Value]) -> Array[[String, OTLP::Value]]
+  def self.attributes(name: String, attrs: Hash[String, Trace::Value], simple_statements: Bool = false) -> Array[[String, OTLP::Value]]
     if (row = OPERATIONS[name]?)
-      Mapping.apply(row, attrs)
+      Mapping.apply(row, attrs, simple_statements)
     else
       Mapping.prefixed(name, attrs)
     end
@@ -111,10 +112,10 @@ module Mapping
   end
 
   # :nodoc:
-  def self.apply(row: Row, attrs: Hash[String, Trace::Value]) -> Array[[String, OTLP::Value]]
+  def self.apply(row: Row, attrs: Hash[String, Trace::Value], simple_statements: Bool = false) -> Array[[String, OTLP::Value]]
     out: Array[[String, OTLP::Value]] = row.constants
     row.attrs.each do |a|
-      if (v = Mapping.value(a, attrs))
+      if (v = Mapping.value(a, attrs, simple_statements))
         out = out.push([a.convention, v])
       end
     end
@@ -122,7 +123,7 @@ module Mapping
   end
 
   # :nodoc:
-  def self.value(a: Attr, attrs: Hash[String, Trace::Value]) -> OTLP::Value?
+  def self.value(a: Attr, attrs: Hash[String, Trace::Value], simple_statements: Bool = false) -> OTLP::Value?
     v = attrs[a.key]?
     return nil if v.nil?
     case a.how
@@ -132,7 +133,7 @@ module Mapping
     when :positive
       (n = v.as?(Int)) && n > 0 ? n : nil
     when :extended_only
-      attrs["protocol"]?.to_s == "extended" ? v : nil
+      simple_statements || attrs["protocol"]?.to_s == "extended" ? v : nil
     when :url_full
       # (The port only when it is not the scheme's default, as the URL was
       # written; an IPv6 host, which `URI#host` gives without them, in

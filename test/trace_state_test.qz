@@ -1,0 +1,48 @@
+require "test"
+
+# OTel::TraceState: W3C `tracestate` as the subscriber carries it.
+class TraceStateTest < Test::Case
+  def test_kept_and_normalized
+    assert_equal("rojo=00f067aa0ba902b7,congo=t61rcWkgMzE", OTel::TraceState.normalize?("rojo=00f067aa0ba902b7, congo=t61rcWkgMzE"))
+    # Empty members and the spaces around members dropped; order kept.
+    assert_equal("a=1,b=2", OTel::TraceState.normalize?(" a=1 ,, \t b=2 "))
+    # A multi-tenant key; a value with spaces inside.
+    assert_equal("t1@sys=x y", OTel::TraceState.normalize?("t1@sys=x y"))
+  end
+
+  def test_nothing_to_carry
+    assert_nil(OTel::TraceState.normalize?(nil))
+    assert_nil(OTel::TraceState.normalize?(""))
+    assert_nil(OTel::TraceState.normalize?(" , "))
+  end
+
+  # A header that does not parse is dropped whole.
+  def test_malformed_is_dropped_whole
+    ["Bad=1", "a=1,b", "a=1,a=2", "a=x,y", "a=", "a=v\x01", "1x=1", "#{"k" * 257}=1"].each do |t|
+      assert_nil(OTel::TraceState.normalize?(t), t.inspect)
+    end
+    members = (1..33).map { |i| "k#{i}=v" }.join(",")
+    assert_nil(OTel::TraceState.normalize?(members))
+    # A long header of many short members: refused at the 33rd, whatever
+    # follows (a bad member after it included).
+    many = (1..5000).map { |i| "a#{i}=1" }.join(",") + ",Bad"
+    assert_nil(OTel::TraceState.normalize?(many))
+    assert_false(OTel::TraceState.normalize?((1..32).map { |i| "k#{i}=v" }.join(",")).nil?)
+  end
+
+  # Over 512 characters: whole entries removed, those over 128 first,
+  # then from the end.
+  def test_truncated_by_whole_entries
+    long = "long=#{"x" * 200}"
+    small = (1..20).map { |i| "k#{i}=#{"v" * 20}" }
+    out = OTel::TraceState.normalize?(([long] + small).join(",")) || ""
+    assert_false(out.include?("long="))
+    assert_true(out.size <= 512)
+    assert_true(out.start_with?("k1="))
+    many = (1..32).map { |i| "k#{i}=#{"v" * 30}" }
+    cut = OTel::TraceState.normalize?(many.join(",")) || ""
+    assert_true(cut.size <= 512)
+    assert_true(cut.start_with?("k1="))
+    assert_false(cut.include?("k32="))
+  end
+end
