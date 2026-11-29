@@ -2,6 +2,15 @@ require "test"
 require "http"
 require "trace"
 
+# A pg.query payload as pg's (built here: otel does not depend on pg).
+data PgPayload(protocol: String)
+  include Trace::Payload
+
+  def attributes -> Hash[String, Trace::Value]
+    {"statement" => "SELECT 1", "protocol" => protocol, "params" => 0, "host" => "db", "port" => 5432, "command" => "SELECT"}
+  end
+end
+
 # The subscriber end to end: operations reported with Trace.span in this
 # program, exported by the subscriber's batch to a stand-in collector (an
 # HTTP::Server on a free port), and read back from the OTLP JSON it got.
@@ -17,8 +26,9 @@ class SubscriberTest < Test::Case
   # batch running, against a stand-in collector; then shuts it down (which
   # sends what is left) and gives the spans exported, as JSON objects.
   def exporting(sampler: OTel::Sampler = OTel::Sampler::ParentBased.new(OTel::Sampler::AlwaysOn),
-                &: (OTel::Subscriber) -> Void) -> Array[JSON::Value]
+                simple_statements: Bool = false, &: (OTel::Subscriber) -> Void) -> Array[JSON::Value]
     bodies = @bodies
+    bodies.set([])
     server = HTTP::Server.new(HTTP.handler do |req|
       body = req.body.read
       bodies.update { |a| a.push(body) }
@@ -27,7 +37,7 @@ class SubscriberTest < Test::Case
     Task.scope do |scope|
       scope.spawn { server.serve }
       sub = OTel::Subscriber.new(service_name: "shop", endpoint: "http://127.0.0.1:#{server.local_address.port}/v1/traces",
-                                 sampler: sampler, delay: 50.ms)
+                                 sampler: sampler, delay: 50.ms, simple_statements: simple_statements)
       scope.spawn { sub.run }
       Trace.subscribe(sub)
       begin
@@ -101,6 +111,36 @@ class SubscriberTest < Test::Case
     fresh = named(spans, "fresh.op")
     assert_nil(fresh["parentSpanId"]?)
     assert_false(fresh["traceId"].as_s == named(spans, "outer.op")["traceId"].as_s)
+  end
+
+  # tracestate: from extract beside a valid traceparent, carried to the
+  # children and injected; none beside an invalid one, or when malformed.
+  def test_tracestate
+    remote = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+    child = ""
+    bad_tp = "-"
+    malformed = "-"
+    none = "-"
+    exporting do |_|
+      Trace.span("server.op", empty, kind: :server, extract: {"traceparent" => remote, "tracestate" => "rojo=00f067aa0ba902b7, congo=t61rcWkgMzE"}) do |_|
+        Trace.span("client.op", empty, kind: :client) { |span| child = span.inject["tracestate"]? || "" }
+      end
+      Trace.span("a.op", empty, kind: :server, extract: {"traceparent" => "junk", "tracestate" => "rojo=1"}) { |span| bad_tp = span.inject["tracestate"]? || "-" }
+      Trace.span("b.op", empty, kind: :server, extract: {"traceparent" => remote, "tracestate" => "Bad=1"}) { |span| malformed = span.inject["tracestate"]? || "-" }
+      Trace.span("c.op", empty) { |span| none = span.inject["tracestate"]? || "-" }
+    end
+    assert_equal("rojo=00f067aa0ba902b7,congo=t61rcWkgMzE", child)
+    assert_equal("-", bad_tp)
+    assert_equal("-", malformed)
+    assert_equal("-", none)
+  end
+
+  # `simple_statements: true` exports the simple protocol's statements.
+  def test_simple_statements
+    plain = exporting { |_| Trace.span("pg.query", PgPayload.new("simple"), kind: :client) { |_| nil } }
+    assert_equal("-", attr(plain[0], "db.query.text"))
+    on = exporting(simple_statements: true) { |_| Trace.span("pg.query", PgPayload.new("simple"), kind: :client) { |_| nil } }
+    assert_equal("SELECT 1", attr(on[0], "db.query.text"))
   end
 
   def test_inject

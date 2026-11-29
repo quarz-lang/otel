@@ -13,6 +13,7 @@ class Span
   @span_id: Bytes
   @parent_id: Bytes?
   @sampled: Bool
+  @tracestate: String?
   @operation: String
   @kind: Int
   @start_ns: Int
@@ -22,8 +23,8 @@ class Span
   @events: Atom[Array[OTLP::EventData]]
 
   # :nodoc:
-  def initialize(@trace_id: Bytes, @span_id: Bytes, @parent_id: Bytes?, @sampled: Bool, @operation: String, @kind: Int,
-                 @start_ns: Int, @start_mono: Duration, name: String)
+  def initialize(@trace_id: Bytes, @span_id: Bytes, @parent_id: Bytes?, @sampled: Bool, @tracestate: String?,
+                 @operation: String, @kind: Int, @start_ns: Int, @start_mono: Duration, name: String)
     @name = Atom[String].new(name)
     @attributes = Atom[Array[[String, OTLP::Value]]].new([])
     @events = Atom[Array[OTLP::EventData]].new([])
@@ -40,6 +41,10 @@ class Span
 
   # Whether the span is sampled (recorded and exported).
   def sampled -> Bool = @sampled
+
+  # The W3C `tracestate` the span carries from its parent ([TraceState]),
+  # nil for none.
+  def tracestate -> String? = @tracestate
 
   # The operation's name as the library reported it (`http.server.request`).
   def operation -> String = @operation

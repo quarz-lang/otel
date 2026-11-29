@@ -64,8 +64,10 @@ class MappingTest < Test::Case
     assert_equal(["db.system.name", "db.namespace", "db.query.text", "db.operation.name", "server.address",
                   "server.port", "db.response.returned_rows"], names(out))
     assert_equal("postgresql", value(out, "db.system.name"))
-    # The simple protocol's text may hold values: not exported.
+    # The simple protocol's text may hold values: not exported, unless the
+    # subscriber was made with `simple_statements: true`.
     assert_false(names(OTel::Mapping.attributes("pg.query", pg_query("simple"))).include?("db.query.text"))
+    assert_true(names(OTel::Mapping.attributes("pg.query", pg_query("simple"), true)).include?("db.query.text"))
     assert_equal("SELECT shop", OTel::Mapping.span_name("pg.query", pg_query("extended"), nil))
     # `params` is the count only and is not exported at all.
     assert_false(names(out).any? { |n| n.include?("param") })
