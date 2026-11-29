@@ -46,7 +46,7 @@ enum Sampler
   end
 
   # As [description].
-  def to_s -> String = description
+  override def to_s -> String = description
 
   # The sampler `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` name
   # (`sampler`, `arg`; nil when unset), as the specification's

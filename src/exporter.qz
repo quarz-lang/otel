@@ -65,12 +65,12 @@ class Exporter
   end
 
   # The endpoint and the headers' names, never their values.
-  def inspect -> String
+  override def inspect -> String
     names = @headers.keys.sort.join(", ")
     "#<OTel::Exporter #{@endpoint} headers: [#{names}]>"
   end
 
-  def to_s -> String = inspect
+  override def to_s -> String = inspect
 
   # POSTs `body` (an OTLP JSON request), within the timeout, given as a
   # deadline on [Time.monotonic] (`deadline`, when a shutdown's grace is

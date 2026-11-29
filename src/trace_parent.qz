@@ -40,7 +40,7 @@ data TraceParent(
   # defines: W3C Trace Context level 1, "Other Flags": "The behavior of
   # other flags, such as (`00000100`) is not defined and is reserved for
   # future use. Vendors MUST set those to zero."
-  def to_s -> String = "00-#{trace_id.hex}-#{parent_id.hex}-#{TraceParent.hex2(flags & 1)}"
+  override def to_s -> String = "00-#{trace_id.hex}-#{parent_id.hex}-#{TraceParent.hex2(flags & 1)}"
 
   # The header `text` as a receiver reads it, or nil when it is not one:
   # nil for an unknown shape, uppercase hex, version `ff`, an all-zero
