@@ -1,3 +1,5 @@
+require "trace"
+
 # The batch span processor: finished spans go into a bounded queue
 # without waiting ([#add]), and a task of their own ([#run]) sends them
 # in batches through an [Exporter].
@@ -142,7 +144,9 @@ class Batch
       failed(batch.size, "the shutdown's grace ran out")
       return
     end
-    result = @exporter.export(OTLP.encode(@resource, @scope, batch), deadline)
+    # (In `Trace.quiet`: the exporter's own request is not traced, or each
+    # export would report a span that a later export sends.)
+    result = Trace.quiet { @exporter.export(OTLP.encode(@resource, @scope, batch), deadline) }
     if result.sent
       @counts.update { |c| c.with(exported: c.exported + batch.size) }
     else

@@ -1,0 +1,231 @@
+require "trace"
+
+# A `Trace` subscriber that records the operations libraries report as
+# OpenTelemetry spans and exports them over OTLP/HTTP with JSON. Attach
+# one for the program; run its batch task beside the application, and
+# shut it down at the end, which sends what is left:
+#
+# ```quarz no_run
+# otel = OTel::Subscriber.new(service_name: "shop")
+# Trace.subscribe(otel)
+# Task.scope do |s|
+#   s.spawn { otel.run }
+#   # ... the application ...
+#   otel.shutdown(5.seconds)
+# end
+# ```
+#
+# `OTel::Subscriber.from_env` makes one from the `OTEL_*` variables.
+#
+# - **The parent** of an operation is the `traceparent` of the headers
+#   the library gave as `extract` when it gave them (a server; no valid
+#   `traceparent` there makes a new trace), else the task's current
+#   operation, else none: a new trace.
+# - **Sampling** ([Sampler], `parentbased_always_on` by default): an
+#   unsampled operation records nothing but still passes its decision on
+#   ([#inject]).
+# - **Clocks:** the wall clock once, when an operation starts; its end is
+#   that plus the monotonic time elapsed.
+# - **What is exported** is the semantic conventions' attributes
+#   ([Mapping]); an error as its class (`error.type`), never its message.
+# - **Nothing waits:** a finished span is put on the [Batch]'s bounded
+#   queue without waiting, dropped and counted when it is full. The
+#   batch's own requests are made in `Trace.quiet`, so they are not
+#   traced.
+# - **An event outside any operation** (a TLS handshake that failed) is
+#   dropped and counted ([#events_dropped]).
+class Subscriber
+  include Trace::Subscriber
+
+  @ids: Ids
+  @sampler: Sampler
+  @batch: Batch
+  @events_dropped: Atom[Int]
+
+  # A subscriber for `service_name`, exporting to `endpoint` (the full
+  # URL: `…/v1/traces`) with `headers`; `resource` adds attributes to the
+  # resource beside `service.name`. `timeout` bounds an export;
+  # `max_queue`, `max_batch` and `delay` are the batch's (see [Batch]).
+  def initialize(*, service_name: String = "unknown_service:quarz",
+                 endpoint: String = "http://localhost:4318/v1/traces", headers: Hash[String, String] = {},
+                 sampler: Sampler = Sampler::ParentBased.new(Sampler::AlwaysOn), timeout: Duration = 10.seconds,
+                 max_queue: Int = 2048, max_batch: Int = 512, delay: Duration = 5.seconds,
+                 resource: Array[[String, OTLP::Value]] = [],
+                 warn: shareable (String) -> Void = ->(m: String) { STDERR.puts(m) })
+    @ids = Ids.new
+    @sampler = sampler
+    res: Array[[String, OTLP::Value]] = [["service.name", service_name]]
+    resource.each { |kv| res = res.push(kv) unless kv[0] == "service.name" }
+    @batch = Batch.new(Exporter.new(endpoint, headers, timeout: timeout), res, "otel",
+                       max_queue: max_queue, max_batch: max_batch, delay: delay, warn: warn)
+    @events_dropped = Atom[Int].new(0)
+  end
+
+  # The batch task: sends finished spans until [#shutdown]. Run it in a
+  # task of its own.
+  def run -> Void = @batch.run
+
+  # Stops taking spans and sends what is left, within `grace`: the
+  # batch's counts.
+  def shutdown(grace: Duration) -> Batch::Counts = @batch.shutdown(grace)
+
+  # The batch's counts so far.
+  def counts -> Batch::Counts = @batch.counts
+
+  # Events reported outside any operation, dropped.
+  def events_dropped -> Int = @events_dropped.get
+
+  # The sampler.
+  def sampler -> Sampler = @sampler
+
+  def start(name: String, kind: Symbol, payload: Trace::Payload, extract: Hash[String, String]?) -> Shareable?
+    trace_id: Bytes? = nil
+    parent_id: Bytes? = nil
+    parent_sampled: Bool? = nil
+    if (h = extract)
+      if (text = h["traceparent"]?) && (tp = TraceParent.parse?(text))
+        trace_id = tp.trace_id
+        parent_id = tp.parent_id
+        parent_sampled = tp.sampled?
+      end
+    elsif (cur = Trace.current(self).as?(Span))
+      trace_id = cur.trace_id
+      parent_id = cur.span_id
+      parent_sampled = cur.sampled
+    end
+    tid = trace_id || @ids.trace_id
+    sampled = @sampler.sample?(tid, parent_sampled)
+    span_name = sampled ? Mapping.span_name(name, payload.attributes, nil) : name
+    Span.new(tid, @ids.span_id, parent_id, sampled, name, Mapping.kind(kind), Span.time_ns(Time.now), Time.monotonic,
+             span_name)
+  end
+
+  def finish(token: Shareable?, payload: Trace::Payload, error: Exception?) -> Void
+    span = token.as?(Span)
+    return nil if span.nil? || !span.sampled
+    end_ns = span.now_ns
+    attrs = payload.attributes
+    route: String? = nil
+    span.extra.each { |kv| route = kv[1].to_s if kv[0] == "http.route" }
+    span.rename(Mapping.span_name(span.operation, attrs, route))
+    exported = Mapping.attributes(span.operation, attrs) + span.extra
+    failed, type, cancelled = Mapping.outcome(span.operation, attrs, error)
+    if (t = type)
+      et: [String, OTLP::Value] = ["error.type", t]
+      exported = exported.push(et)
+    end
+    if cancelled
+      c: [String, OTLP::Value] = ["cancelled", true]
+      exported = exported.push(c)
+    end
+    @batch.add(OTLP::SpanData.new(span.trace_id, span.span_id, span.parent_id, span.name, span.kind, span.start_ns,
+                                  end_ns, exported, span.events, failed))
+    nil
+  end
+
+  def event(name: String, payload: Trace::Payload) -> Void
+    span = Trace.current(self).as?(Span)
+    if span.nil?
+      @events_dropped.update { |n| n + 1 }
+      return nil
+    end
+    return nil unless span.sampled
+    attrs = payload.attributes
+    case name
+    when "http.server.route"
+      if (p = attrs["pattern"]?)
+        span.add_attribute("http.route", p.to_s)
+      end
+    when "bezel.action"
+      span.add_attribute("code.function.name", "#{attrs["controller"]?}##{attrs["action"]?}")
+    else
+      span.add_event(OTLP::EventData.new(span.now_ns, name, Mapping.event_attributes(name, attrs)))
+    end
+    nil
+  end
+
+  def inject(token: Shareable?) -> Hash[String, String]
+    span = token.as?(Span)
+    return {} if span.nil?
+    {"traceparent" => TraceParent.new(span.trace_id, span.span_id, span.sampled ? 1 : 0).to_s}
+  end
+
+  # A subscriber made from the `OTEL_*` variables of `env` (the
+  # specification's names); nil when `OTEL_SDK_DISABLED` is `true`. The
+  # keywords `service_name`, `endpoint`, `headers` and `sampler`, when
+  # given, take the place of their variables; the timeout and the batch's
+  # sizes and delay come from the environment or their defaults.
+  #
+  # - `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` (`k=v,k=v`,
+  #   percent-decoded);
+  # - `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (used as it is), else
+  #   `OTEL_EXPORTER_OTLP_ENDPOINT` with `/v1/traces` added;
+  # - `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, else `OTEL_EXPORTER_OTLP_HEADERS`
+  #   (`k=v,k=v`, percent-decoded);
+  # - `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, else `OTEL_EXPORTER_OTLP_TIMEOUT`
+  #   (milliseconds);
+  # - `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, else `OTEL_EXPORTER_OTLP_PROTOCOL`:
+  #   `http/json` only; another raises [ArgumentError] naming it;
+  # - `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` ([Sampler.parse]);
+  # - `OTEL_BSP_MAX_QUEUE_SIZE`, `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`,
+  #   `OTEL_BSP_SCHEDULE_DELAY` (milliseconds).
+  #
+  # A value that is not a number where one is wanted is warned about and
+  # ignored.
+  def self.from_env(env: Hash[String, String] = ENV, *, service_name: String? = nil, endpoint: String? = nil,
+                    headers: Hash[String, String]? = nil, sampler: Sampler? = nil,
+                    warn: shareable (String) -> Void = ->(m: String) { STDERR.puts(m) }) -> Subscriber?
+    return nil if (env["OTEL_SDK_DISABLED"]? || "").strip.downcase == "true"
+    protocol = env["OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"]? || env["OTEL_EXPORTER_OTLP_PROTOCOL"]?
+    if (p = protocol) && p.strip != "http/json"
+      raise ArgumentError.new("otel: OTLP protocol #{p.strip.inspect} is not supported (http/json only)")
+    end
+    point = endpoint || env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"]? ||
+            ((base = env["OTEL_EXPORTER_OTLP_ENDPOINT"]?) ? "#{base.chomp("/")}/v1/traces" : nil)
+    heads = headers || Subscriber.pairs(env["OTEL_EXPORTER_OTLP_TRACES_HEADERS"]? || env["OTEL_EXPORTER_OTLP_HEADERS"]? || "")
+    timeout = Subscriber.ms(env, "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", warn) || Subscriber.ms(env, "OTEL_EXPORTER_OTLP_TIMEOUT", warn)
+    resource: Array[[String, OTLP::Value]] = []
+    Subscriber.pairs(env["OTEL_RESOURCE_ATTRIBUTES"]? || "").each do |k, v|
+      kv: [String, OTLP::Value] = [k, v]
+      resource = resource.push(kv)
+    end
+    name = service_name || env["OTEL_SERVICE_NAME"]? ||
+           resource.select { |kv| kv[0] == "service.name" }.map { |kv| kv[1].to_s }.first? || "unknown_service:quarz"
+    Subscriber.new(service_name: name, endpoint: point || "http://localhost:4318/v1/traces", headers: heads,
+                   sampler: sampler || Sampler.parse(env["OTEL_TRACES_SAMPLER"]?, env["OTEL_TRACES_SAMPLER_ARG"]?, warn),
+                   timeout: timeout || 10.seconds,
+                   max_queue: Subscriber.int(env, "OTEL_BSP_MAX_QUEUE_SIZE", warn) || 2048,
+                   max_batch: Subscriber.int(env, "OTEL_BSP_MAX_EXPORT_BATCH_SIZE", warn) || 512,
+                   delay: Subscriber.ms(env, "OTEL_BSP_SCHEDULE_DELAY", warn) || 5.seconds,
+                   resource: resource, warn: warn)
+  end
+
+  # :nodoc:
+  # `k=v,k=v`, each side trimmed and percent-decoded; an entry without `=`
+  # is skipped.
+  def self.pairs(text: String) -> Hash[String, String]
+    out: Hash[String, String] = {}
+    text.split(",").each do |entry|
+      k, sep, v = entry.partition("=")
+      next if sep.empty? || k.strip.empty?
+      out = out.put(URI.decode_component(k.strip) || k.strip, URI.decode_component(v.strip) || v.strip)
+    end
+    out
+  end
+
+  # :nodoc:
+  def self.int(env: Hash[String, String], name: String, warn: shareable (String) -> Void) -> Int?
+    text = env[name]?
+    return nil if text.nil? || text.strip.empty?
+    t = text.strip
+    return t.to_i if t.match?(/\A[0-9]+\z/) && t.to_i > 0
+    warn.call("otel: #{name} is not a positive number; ignored")
+    nil
+  end
+
+  # :nodoc:
+  def self.ms(env: Hash[String, String], name: String, warn: shareable (String) -> Void) -> Duration?
+    n = Subscriber.int(env, name, warn)
+    n ? n.ms : nil
+  end
+end

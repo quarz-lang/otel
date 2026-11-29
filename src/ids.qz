@@ -1,0 +1,62 @@
+require "crypto"
+
+# :nodoc:
+# Trace and span ids from the system's random source ([Crypto.random_bytes]),
+# drawn 4 KiB at a time and handed out under an [Atom], so that a span is
+# not a system call. An all-zero id (invalid in W3C Trace Context) is drawn
+# again. Shared by every task: nothing here waits (the refill reads the
+# system's random source, which does not block once the system has
+# booted).
+class Ids
+  include Shareable
+
+  # Bytes drawn at a time.
+  BLOCK = 4096
+
+  ZERO_TRACE = Bytes.from_hex("00" * 16)
+  ZERO_SPAN = Bytes.from_hex("00" * 8)
+
+  # The block being handed out, and the offset of its next unused byte.
+  @pool: Atom[[Bytes, Int]]
+
+  def initialize
+    @pool = Atom[[Bytes, Int]].new([Bytes.new, 0])
+  end
+
+  # A new 16-byte trace id.
+  def trace_id -> Bytes
+    loop do
+      id = take(16)
+      return id unless id == ZERO_TRACE
+    end
+  end
+
+  # A new 8-byte span id.
+  def span_id -> Bytes
+    loop do
+      id = take(8)
+      return id unless id == ZERO_SPAN
+    end
+  end
+
+  # `n` bytes of the pool, refilled when it has fewer left.
+  private def take(n: Int) -> Bytes
+    loop do
+      got: Bytes? = nil
+      @pool.update do |p|
+        buf = p[0]
+        at = p[1]
+        if at + n <= buf.size
+          got = buf.slice(at, n)
+          [buf, at + n]
+        else
+          got = nil
+          [Crypto.random_bytes(BLOCK), 0]
+        end
+      end
+      if (g = got)
+        return g
+      end
+    end
+  end
+end

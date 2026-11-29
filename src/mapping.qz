@@ -1,0 +1,208 @@
+# How a library's operations and events, reported through `Trace` with
+# short attribute names of their own, become OpenTelemetry spans: their
+# kind, their name, and the semantic conventions' attribute names. The
+# table is data, one row per operation, so that it reads against the
+# conventions: OpenTelemetry semantic conventions v1.45.0
+# (https://github.com/open-telemetry/semantic-conventions/tree/v1.45.0).
+#
+# - A known operation exports the attributes its row lists and nothing
+#   else of its payload: an attribute a library adds later stays in the
+#   process until a row says what it is.
+# - An operation without a row exports each attribute as
+#   `{prefix}.{key}`, the prefix being the operation's name up to its last
+#   dot (`mylib.fetch`'s `path` is `mylib.path`). A key that has a dot
+#   itself is prefixed all the same (`mylib.http.x`): nothing of an
+#   unknown operation can take a convention's name.
+module Mapping
+  # One attribute of a row: the convention's name, the payload's key it
+  # comes from, and how (`:as_is`; `:http_version`, `HTTP/1.1` → `1.1`;
+  # `:positive`, only when above 0; `:extended_only`, only when the
+  # payload's `protocol` is `extended`; `:url_full`, the client's
+  # `scheme://host[:port]/path`, the port only when not the scheme's
+  # default, an IPv6 host in brackets).
+  data Attr = (convention: String, key: String, how: Symbol)
+
+  # A row: the attributes every span of the operation has, and those it
+  # takes from the payload.
+  data Row = (constants: Array[[String, OTLP::Value]], attrs: Array[Attr])
+
+  HTTP_SERVER = Row.new([], [
+    Attr.new("http.request.method", "method", :as_is),
+    Attr.new("url.path", "path", :as_is),
+    Attr.new("url.scheme", "scheme", :as_is),
+    Attr.new("network.protocol.version", "version", :http_version),
+    Attr.new("client.address", "peer", :as_is),
+    Attr.new("http.response.status_code", "status", :as_is),
+    Attr.new("http.request.body.size", "size", :as_is)
+  ])
+
+  HTTP_CLIENT = Row.new([], [
+    Attr.new("http.request.method", "method", :as_is),
+    Attr.new("server.address", "host", :as_is),
+    Attr.new("server.port", "port", :as_is),
+    Attr.new("url.full", "path", :url_full),
+    Attr.new("http.response.status_code", "status", :as_is),
+    Attr.new("http.request.resend_count", "resend", :positive)
+  ])
+
+  PG_QUERY = Row.new([["db.system.name", "postgresql"]], [
+    Attr.new("db.namespace", "database", :as_is),
+    Attr.new("db.query.text", "statement", :extended_only),
+    Attr.new("db.operation.name", "command", :as_is),
+    Attr.new("server.address", "host", :as_is),
+    Attr.new("server.port", "port", :as_is),
+    Attr.new("db.response.status_code", "sqlstate", :as_is),
+    Attr.new("db.response.returned_rows", "rows", :as_is)
+  ])
+
+  PG_CONNECT = Row.new([["db.system.name", "postgresql"]], [
+    Attr.new("db.namespace", "database", :as_is),
+    Attr.new("server.address", "host", :as_is),
+    Attr.new("server.port", "port", :as_is),
+    Attr.new("db.response.status_code", "sqlstate", :as_is)
+  ])
+
+  PG_TRANSACTION = Row.new([["db.system.name", "postgresql"]], [
+    Attr.new("db.namespace", "database", :as_is),
+    Attr.new("server.address", "host", :as_is),
+    Attr.new("server.port", "port", :as_is),
+    Attr.new("pg.transaction.outcome", "outcome", :as_is)
+  ])
+
+  # The operations' rows, by the name `Trace.span` was given.
+  OPERATIONS = {"http.server.request" => HTTP_SERVER, "http.client.request" => HTTP_CLIENT,
+                "pg.query" => PG_QUERY, "pg.connect" => PG_CONNECT, "pg.transaction" => PG_TRANSACTION}
+
+  # The events' rows. `http.server.route` and `bezel.action` change the
+  # current span instead of being events of their own ([Subscriber#event]).
+  EVENTS = {"pg.pool.wait" => Row.new([], [Attr.new("pg.pool.waited_ms", "waited_ms", :as_is),
+                                           Attr.new("pg.pool.size", "size", :as_is)]),
+            "bezel.error" => Row.new([], [Attr.new("exception.type", "class", :as_is),
+                                          Attr.new("http.response.status_code", "status", :as_is)])}
+
+  # The OTLP kind of a `Trace` kind.
+  def self.kind(kind: Symbol) -> Int
+    case kind
+    when :server then OTLP::KIND_SERVER
+    when :client then OTLP::KIND_CLIENT
+    when :producer then OTLP::KIND_PRODUCER
+    when :consumer then OTLP::KIND_CONSUMER
+    else OTLP::KIND_INTERNAL
+    end
+  end
+
+  # The exported attributes of operation `name` given its payload's
+  # attributes.
+  def self.attributes(name: String, attrs: Hash[String, Trace::Value]) -> Array[[String, OTLP::Value]]
+    if (row = OPERATIONS[name]?)
+      Mapping.apply(row, attrs)
+    else
+      Mapping.prefixed(name, attrs)
+    end
+  end
+
+  # The exported attributes of event `name`.
+  def self.event_attributes(name: String, attrs: Hash[String, Trace::Value]) -> Array[[String, OTLP::Value]]
+    if (row = EVENTS[name]?)
+      Mapping.apply(row, attrs)
+    else
+      Mapping.prefixed(name, attrs)
+    end
+  end
+
+  # :nodoc:
+  def self.apply(row: Row, attrs: Hash[String, Trace::Value]) -> Array[[String, OTLP::Value]]
+    out: Array[[String, OTLP::Value]] = row.constants
+    row.attrs.each do |a|
+      if (v = Mapping.value(a, attrs))
+        out = out.push([a.convention, v])
+      end
+    end
+    out
+  end
+
+  # :nodoc:
+  def self.value(a: Attr, attrs: Hash[String, Trace::Value]) -> OTLP::Value?
+    v = attrs[a.key]?
+    return nil if v.nil?
+    case a.how
+    when :http_version
+      text = v.to_s
+      text.start_with?("HTTP/") ? text[5..] : text
+    when :positive
+      (n = v.as?(Int)) && n > 0 ? n : nil
+    when :extended_only
+      attrs["protocol"]?.to_s == "extended" ? v : nil
+    when :url_full
+      # (The port only when it is not the scheme's default, as the URL was
+      # written; an IPv6 host, which `URI#host` gives without them, in
+      # brackets.)
+      scheme = attrs["scheme"]?.to_s
+      host = attrs["host"]?.to_s
+      host = "[#{host}]" if host.include?(":")
+      port = attrs["port"]?.as?(Int)
+      default = (scheme == "http" && port == 80) || (scheme == "https" && port == 443)
+      "#{scheme}://#{host}#{port && !default ? ":#{port}" : ""}#{v}"
+    else
+      v
+    end
+  end
+
+  # :nodoc:
+  def self.prefixed(name: String, attrs: Hash[String, Trace::Value]) -> Array[[String, OTLP::Value]]
+    prefix = name.include?(".") ? name.rpartition(".")[0] : name
+    out: Array[[String, OTLP::Value]] = []
+    attrs.keys.sort.each { |k| out = out.push(["#{prefix}.#{k}", attrs[k]]) }
+    out
+  end
+
+  # The span's name: `{method} {route}` (or `{method}`) for an HTTP
+  # server, `{method}` for a client, `{command} {database}` (or
+  # `{command}`) for a query; else the operation's name.
+  def self.span_name(name: String, attrs: Hash[String, Trace::Value], route: String?) -> String
+    case name
+    when "http.server.request"
+      m = attrs["method"]?.to_s
+      (r = route) ? "#{m} #{r}" : m
+    when "http.client.request" then attrs["method"]?.to_s
+    when "pg.query"
+      c = attrs["command"]?
+      d = attrs["database"]?
+      c ? (d ? "#{c} #{d}" : c.to_s) : name
+    else name
+    end
+  end
+
+  # Whether the span failed, and its `error.type`, from the operation's
+  # last attributes and what `finish` was given:
+  # - an exception that left the operation: its class, unless it is a
+  #   `Task::Cancelled` (stopped, not failed: `cancelled` is set) or a
+  #   `SystemExit` (the program chose to end); never its message;
+  # - else an HTTP server's 5xx (the handler's class when the server
+  #   reported one, else the status) or a client's 4xx or 5xx (the
+  #   status);
+  # - else a query's or a connection's SQLSTATE.
+  def self.outcome(name: String, attrs: Hash[String, Trace::Value], error: Exception?) -> [Bool, String?, Bool]
+    if (e = error)
+      return [false, nil, true] if e.is_a?(Task::Cancelled)
+      return [false, nil, false] if e.is_a?(SystemExit)
+      return [true, e.class.name, false]
+    end
+    status = attrs["status"]?.as?(Int)
+    case name
+    when "http.server.request"
+      if (s = status) && s >= 500
+        return [true, (attrs["error"]?.as?(String)) || s.to_s, false]
+      end
+    when "http.client.request"
+      if (s = status) && s >= 400
+        return [true, s.to_s, false]
+      end
+    when "pg.query", "pg.connect"
+      if (code = attrs["sqlstate"]?.as?(String))
+        return [true, code, false]
+      end
+    end
+    [false, nil, false]
+  end
+end
