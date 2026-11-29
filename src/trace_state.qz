@@ -38,12 +38,16 @@ module TraceState
     t.split(",").each do |raw|
       m = raw.strip
       next if m.empty?
+      # (The bound first: the header is the network's, and a long list of
+      # short members is refused before any work per member, the
+      # duplicate-key scan included.)
+      return nil if members.size == MAX_MEMBERS
       k, sep, v = m.partition("=")
       return nil if sep.empty? || !k.match?(KEY) || !v.match?(VALUE) || keys.include?(k)
       keys = keys.push(k)
       members = members.push(m)
     end
-    return nil if members.empty? || members.size > MAX_MEMBERS
+    return nil if members.empty?
     kept = TraceState.truncate(members)
     kept.empty? ? nil : kept.join(",")
   end

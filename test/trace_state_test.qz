@@ -23,6 +23,10 @@ class TraceStateTest < Test::Case
     end
     members = (1..33).map { |i| "k#{i}=v" }.join(",")
     assert_nil(OTel::TraceState.normalize?(members))
+    # A long header of many short members: refused at the 33rd, whatever
+    # follows (a bad member after it included).
+    many = (1..5000).map { |i| "a#{i}=1" }.join(",") + ",Bad"
+    assert_nil(OTel::TraceState.normalize?(many))
     assert_false(OTel::TraceState.normalize?((1..32).map { |i| "k#{i}=v" }.join(",")).nil?)
   end
 
