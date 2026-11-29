@@ -1,0 +1,92 @@
+# The token [Subscriber] gives `Trace` for an operation: its identity,
+# fixed when it starts, and what changes while it runs (its name, which a
+# route renames; its attributes; its events), each in an [Atom].
+#
+# Nothing holds a span but the operation's own frame in `Trace` and, once
+# finished, the batch queue: a span whose `finish` never comes (its task
+# killed outright) is dropped with the frame, and nothing is kept for it
+# anywhere else.
+class Span
+  include Shareable
+
+  @trace_id: Bytes
+  @span_id: Bytes
+  @parent_id: Bytes?
+  @sampled: Bool
+  @operation: String
+  @kind: Int
+  @start_ns: Int
+  @start_mono: Duration
+  @name: Atom[String]
+  @attributes: Atom[Array[[String, OTLP::Value]]]
+  @events: Atom[Array[OTLP::EventData]]
+
+  # :nodoc:
+  def initialize(@trace_id: Bytes, @span_id: Bytes, @parent_id: Bytes?, @sampled: Bool, @operation: String, @kind: Int,
+                 @start_ns: Int, @start_mono: Duration, name: String)
+    @name = Atom[String].new(name)
+    @attributes = Atom[Array[[String, OTLP::Value]]].new([])
+    @events = Atom[Array[OTLP::EventData]].new([])
+  end
+
+  # The trace's id (16 bytes).
+  def trace_id -> Bytes = @trace_id
+
+  # The span's id (8 bytes).
+  def span_id -> Bytes = @span_id
+
+  # The parent span's id, nil for a root.
+  def parent_id -> Bytes? = @parent_id
+
+  # Whether the span is sampled (recorded and exported).
+  def sampled -> Bool = @sampled
+
+  # The operation's name as the library reported it (`http.server.request`).
+  def operation -> String = @operation
+
+  # The OTLP kind (`OTLP::KIND_*`).
+  def kind -> Int = @kind
+
+  # The span's name, as it will be exported.
+  def name -> String = @name.get
+
+  # :nodoc:
+  def rename(name: String) -> Void
+    @name.set(name)
+    nil
+  end
+
+  # :nodoc:
+  # Attributes the span gained from events (a route, an action): kept
+  # apart from the payload's, which `finish` maps from the last payload.
+  def extra -> Array[[String, OTLP::Value]] = @attributes.get
+
+  # :nodoc:
+  def add_attribute(key: String, value: OTLP::Value) -> Void
+    @attributes.update { |a| a.reject { |kv| kv[0] == key }.push([key, value]) }
+    nil
+  end
+
+  # :nodoc:
+  def events -> Array[OTLP::EventData] = @events.get
+
+  # :nodoc:
+  def add_event(e: OTLP::EventData) -> Void
+    @events.update { |a| a.push(e) }
+    nil
+  end
+
+  # The wall-clock time the span started, in nanoseconds since the epoch.
+  def start_ns -> Int = @start_ns
+
+  # The time now as this span measures it: its start plus the monotonic
+  # time elapsed, so that a step of the wall clock cannot make a span
+  # negative or huge.
+  def now_ns -> Int = @start_ns + Span.nanos(Time.monotonic - @start_mono)
+
+  # :nodoc:
+  def self.nanos(d: Duration) -> Int = (d.to_f * 1_000_000_000.0).round.to_i
+
+  # :nodoc:
+  def self.time_ns(t: Time) -> Int = t.to_i * 1_000_000_000 + t.nsec
+end

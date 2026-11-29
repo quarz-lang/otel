@@ -1,0 +1,112 @@
+require "test"
+require "http"
+require "trace"
+
+# A payload of attributes given by hand (pg's, while pg does not report
+# through Trace; an unknown library's).
+data HandPayload(attrs: Hash[String, Trace::Value])
+  include Trace::Payload
+
+  def attributes -> Hash[String, Trace::Value] = attrs
+end
+
+# OTel::Mapping, row by row: the std payloads (and pg's, by hand) to the
+# semantic conventions' names (v1.45.0).
+class MappingTest < Test::Case
+  def names(attrs: Array[[String, OTel::OTLP::Value]]) -> Array[String] = attrs.map { |kv| kv[0] }
+
+  def value(attrs: Array[[String, OTel::OTLP::Value]], key: String) -> String
+    attrs.each { |kv| return kv[1].to_s if kv[0] == key }
+    "-"
+  end
+
+  def server_payload(status: Int?, error: String? = nil) -> Hash[String, Trace::Value]
+    HTTP::Server::RequestEvent.new("GET", "/users/7", "https", "HTTP/1.1", "10.0.0.1", status, 12, error).attributes
+  end
+
+  def test_http_server_request
+    out = OTel::Mapping.attributes("http.server.request", server_payload(200))
+    assert_equal(["http.request.method", "url.path", "url.scheme", "network.protocol.version", "client.address",
+                  "http.response.status_code", "http.request.body.size"], names(out))
+    assert_equal("1.1", value(out, "network.protocol.version"))
+    assert_equal("GET", OTel::Mapping.span_name("http.server.request", server_payload(200), nil))
+    assert_equal("GET /users/{id}", OTel::Mapping.span_name("http.server.request", server_payload(200), "/users/{id}"))
+  end
+
+  def test_http_client_request
+    p = HTTP::Client::RequestEvent.new("POST", "https", "api.example", 8443, "/v1/x", 201, 1).attributes
+    out = OTel::Mapping.attributes("http.client.request", p)
+    assert_equal(["http.request.method", "server.address", "server.port", "url.full", "http.response.status_code",
+                  "http.request.resend_count"], names(out))
+    assert_equal("https://api.example:8443/v1/x", value(out, "url.full"))
+    first = HTTP::Client::RequestEvent.new("GET", "http", "h", 80, "/", 200, 0).attributes
+    assert_false(names(OTel::Mapping.attributes("http.client.request", first)).include?("http.request.resend_count"))
+    assert_equal("POST", OTel::Mapping.span_name("http.client.request", p, nil))
+  end
+
+  def pg_query(protocol: String, sqlstate: String? = nil) -> Hash[String, Trace::Value]
+    h: Hash[String, Trace::Value] = {"statement" => "SELECT 1", "protocol" => protocol, "params" => 0, "host" => "db",
+                                     "port" => 5432, "database" => "shop", "rows" => 1, "command" => "SELECT"}
+    (s = sqlstate) ? h.put("sqlstate", s) : h
+  end
+
+  def test_pg_query
+    out = OTel::Mapping.attributes("pg.query", pg_query("extended"))
+    assert_equal(["db.system.name", "db.namespace", "db.query.text", "db.operation.name", "server.address",
+                  "server.port", "db.response.returned_rows"], names(out))
+    assert_equal("postgresql", value(out, "db.system.name"))
+    # The simple protocol's text may hold values: not exported.
+    assert_false(names(OTel::Mapping.attributes("pg.query", pg_query("simple"))).include?("db.query.text"))
+    assert_equal("SELECT shop", OTel::Mapping.span_name("pg.query", pg_query("extended"), nil))
+    # `params` is the count only and is not exported at all.
+    assert_false(names(out).any? { |n| n.include?("param") })
+  end
+
+  def test_pg_connect_and_transaction
+    c: Hash[String, Trace::Value] = {"database" => "shop", "host" => "db", "port" => 5432, "tls" => true}
+    assert_equal(["db.system.name", "db.namespace", "server.address", "server.port"], names(OTel::Mapping.attributes("pg.connect", c)))
+    t: Hash[String, Trace::Value] = {"database" => "shop", "host" => "db", "port" => 5432, "outcome" => "committed"}
+    out = OTel::Mapping.attributes("pg.transaction", t)
+    assert_equal("committed", value(out, "pg.transaction.outcome"))
+  end
+
+  def test_events
+    w: Hash[String, Trace::Value] = {"waited_ms" => 120, "size" => 4}
+    assert_equal(["pg.pool.waited_ms", "pg.pool.size"], names(OTel::Mapping.event_attributes("pg.pool.wait", w)))
+    e: Hash[String, Trace::Value] = {"class" => "ArgumentError", "status" => 500}
+    assert_equal(["exception.type", "http.response.status_code"], names(OTel::Mapping.event_attributes("bezel.error", e)))
+  end
+
+  # An operation without a row: each attribute under the name's prefix,
+  # a dotted key included; a known operation exports only its row's.
+  def test_unknown_operations_and_extra_keys
+    a: Hash[String, Trace::Value] = {"path" => "/a", "http.method" => "GET"}
+    assert_equal(["mylib.http.method", "mylib.path"], names(OTel::Mapping.attributes("mylib.fetch", a)))
+    assert_equal(["plain.path", "plain.http.method"].sort, names(OTel::Mapping.attributes("plain", a)).sort)
+    extra = server_payload(200).put("secret", "x")
+    assert_false(names(OTel::Mapping.attributes("http.server.request", extra)).include?("secret"))
+  end
+
+  def test_kinds
+    assert_equal(OTel::OTLP::KIND_SERVER, OTel::Mapping.kind(:server))
+    assert_equal(OTel::OTLP::KIND_CONSUMER, OTel::Mapping.kind(:consumer))
+    assert_equal(OTel::OTLP::KIND_INTERNAL, OTel::Mapping.kind(:internal))
+  end
+
+  def test_outcomes
+    ok = OTel::Mapping.outcome("http.server.request", server_payload(200), nil)
+    assert_equal("false - false", "#{ok[0]} #{ok[1] || "-"} #{ok[2]}")
+    five = OTel::Mapping.outcome("http.server.request", server_payload(500, "ArgumentError"), nil)
+    assert_equal("true ArgumentError", "#{five[0]} #{five[1]}")
+    bare = OTel::Mapping.outcome("http.server.request", server_payload(503), nil)
+    assert_equal("true 503", "#{bare[0]} #{bare[1]}")
+    client = OTel::Mapping.outcome("http.client.request", HTTP::Client::RequestEvent.new("GET", "http", "h", 80, "/", 404, 0).attributes, nil)
+    assert_equal("true 404", "#{client[0]} #{client[1]}")
+    q = OTel::Mapping.outcome("pg.query", pg_query("extended", "23505"), nil)
+    assert_equal("true 23505", "#{q[0]} #{q[1]}")
+    raised = OTel::Mapping.outcome("x", Hash[String, Trace::Value].new, ArgumentError.new("secret detail"))
+    assert_equal("true ArgumentError false", "#{raised[0]} #{raised[1]} #{raised[2]}")
+    cancelled = OTel::Mapping.outcome("x", Hash[String, Trace::Value].new, Task::Cancelled.new)
+    assert_equal("false - true", "#{cancelled[0]} #{cancelled[1] || "-"} #{cancelled[2]}")
+  end
+end

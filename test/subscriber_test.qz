@@ -1,0 +1,196 @@
+require "test"
+require "http"
+require "trace"
+
+# The subscriber end to end: operations reported with Trace.span in this
+# program, exported by the subscriber's batch to a stand-in collector (an
+# HTTP::Server on a free port), and read back from the OTLP JSON it got.
+class SubscriberTest < Test::Case
+  # The subscriber is the program's for the test: its tests run one at a
+  # time, and nothing else meanwhile, under `quarz test --parallel`.
+  override def self.serial? -> Bool = true
+
+  # The bodies the stand-in received.
+  @bodies: Atom[Array[String]] = Atom[Array[String]].new([])
+
+  # Runs the block with a subscriber attached (`sampler` given), its
+  # batch running, against a stand-in collector; then shuts it down (which
+  # sends what is left) and gives the spans exported, as JSON objects.
+  def exporting(sampler: OTel::Sampler = OTel::Sampler::ParentBased.new(OTel::Sampler::AlwaysOn),
+                &: (OTel::Subscriber) -> Void) -> Array[JSON::Value]
+    bodies = @bodies
+    server = HTTP::Server.new(HTTP.handler do |req|
+      body = req.body.read
+      bodies.update { |a| a.push(body) }
+      HTTP::Server::Response.text("{}")
+    end, host: "127.0.0.1", port: 0)
+    Task.scope do |scope|
+      scope.spawn { server.serve }
+      sub = OTel::Subscriber.new(service_name: "shop", endpoint: "http://127.0.0.1:#{server.local_address.port}/v1/traces",
+                                 sampler: sampler, delay: 50.ms)
+      scope.spawn { sub.run }
+      Trace.subscribe(sub)
+      begin
+        yield sub
+      ensure
+        Trace.unsubscribe(sub)
+        sub.shutdown(5.seconds)
+        server.shutdown
+      end
+    end
+    out: Array[JSON::Value] = []
+    @bodies.get.each do |b|
+      JSON.parse(b)["resourceSpans"][0]["scopeSpans"][0]["spans"].as_a.each { |s| out = out.push(s) }
+    end
+    out
+  end
+
+  def named(spans: Array[JSON::Value], name: String) -> JSON::Value
+    spans.each { |s| return s if s["name"].as_s == name }
+    raise ArgumentError.new("no span #{name}")
+  end
+
+  def attr(span: JSON::Value, key: String) -> String
+    (span["attributes"]?&.as_a || []).each do |a|
+      if a["key"].as_s == key
+        v = a["value"]
+        if (t = v["stringValue"]? || v["intValue"]?)
+          return t.as_s
+        end
+        return v["boolValue"]?.to_s
+      end
+    end
+    "-"
+  end
+
+  def empty -> Trace::Empty = Trace::Empty.new
+
+  def test_parents_and_ids
+    spans = exporting do |_|
+      Trace.span("outer.op", empty) do |_|
+        Trace.span("inner.op", empty) { |_| nil }
+      end
+    end
+    outer = named(spans, "outer.op")
+    inner = named(spans, "inner.op")
+    assert_equal(outer["traceId"].as_s, inner["traceId"].as_s)
+    assert_equal(outer["spanId"].as_s, inner["parentSpanId"].as_s)
+    assert_nil(outer["parentSpanId"]?)
+    assert_equal(32, outer["traceId"].as_s.size)
+    assert_equal(16, outer["spanId"].as_s.size)
+    # The end is the start plus the monotonic time elapsed.
+    assert_true(outer["endTimeUnixNano"].as_s.to_i >= outer["startTimeUnixNano"].as_s.to_i)
+  end
+
+  # A server's `extract` alone gives the parent: a valid traceparent
+  # continues its trace; none (or an invalid one) starts a new trace, even
+  # inside another operation.
+  def test_extract
+    remote = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+    spans = exporting do |_|
+      req = HTTP::Server::RequestEvent.new("GET", "/", "http", "HTTP/1.1", nil, nil, nil, nil)
+      Trace.span("http.server.request", req, kind: :server, extract: {"traceparent" => remote}) { |_| nil }
+      Trace.span("outer.op", empty) do |_|
+        Trace.span("fresh.op", empty, kind: :server, extract: {"traceparent" => "garbage"}) { |_| nil }
+      end
+    end
+    s = named(spans, "GET")
+    assert_equal("0af7651916cd43dd8448eb211c80319c", s["traceId"].as_s)
+    assert_equal("b7ad6b7169203331", s["parentSpanId"].as_s)
+    assert_equal(2, s["kind"].as_i)
+    fresh = named(spans, "fresh.op")
+    assert_nil(fresh["parentSpanId"]?)
+    assert_false(fresh["traceId"].as_s == named(spans, "outer.op")["traceId"].as_s)
+  end
+
+  def test_inject
+    got = ""
+    spans = exporting do |_|
+      Trace.span("client.op", empty, kind: :client) { |span| got = span.inject["traceparent"]? || "" }
+    end
+    s = named(spans, "client.op")
+    assert_equal("00-#{s["traceId"].as_s}-#{s["spanId"].as_s}-01", got)
+  end
+
+  # Unsampled: nothing exported, and the decision still goes on (`-00`),
+  # so a child's process follows it.
+  def test_unsampled
+    got = ""
+    spans = exporting(OTel::Sampler::ParentBased.new(OTel::Sampler::AlwaysOff)) do |_|
+      Trace.span("quiet.op", empty) do |span|
+        got = span.inject["traceparent"]? || ""
+        Trace.span("child.op", empty) { |_| nil }
+      end
+    end
+    assert_equal(0, spans.size)
+    assert_true(got.end_with?("-00"))
+  end
+
+  # A route event renames the server span and sets http.route; the
+  # action sets code.function.name; std's payload is mapped.
+  def test_a_routed_server_request
+    spans = exporting do |_|
+      p = HTTP::Server::RequestEvent.new("GET", "/users/7", "http", "HTTP/1.1", "127.0.0.1", nil, nil, nil)
+      Trace.span("http.server.request", p, kind: :server, extract: Hash[String, String].new) do |span|
+        Trace.event("http.server.route", HTTP::RouteEvent.new("/users/{id}"))
+        Trace.event("bezel.action", HTTP::RouteEvent.new("ignored"))
+        span.set(HTTP::Server::RequestEvent.new("GET", "/users/7", "http", "HTTP/1.1", "127.0.0.1", 200, nil, nil))
+      end
+    end
+    s = named(spans, "GET /users/{id}")
+    assert_equal("/users/{id}", attr(s, "http.route"))
+    assert_equal("200", attr(s, "http.response.status_code"))
+    assert_equal("1.1", attr(s, "network.protocol.version"))
+    assert_nil(s["status"]?)
+  end
+
+  # An error: its class, never its message; a cancellation: not an error.
+  def test_errors
+    spans = exporting do |_|
+      assert_raise(ArgumentError) { Trace.span("failing.op", empty) { |_| raise ArgumentError.new("secret detail") } }
+      assert_raise(Task::Timeout) do
+        Task.timeout(20.ms) { Trace.span("cut.op", empty) { |_| Task.sleep(5.seconds) } }
+      end
+    end
+    f = named(spans, "failing.op")
+    assert_equal(2, f["status"]["code"].as_i)
+    assert_equal("ArgumentError", attr(f, "error.type"))
+    assert_false(JSON.generate(f).include?("secret"))
+    c = named(spans, "cut.op")
+    assert_nil(c["status"]?)
+    assert_equal("true", attr(c, "cancelled"))
+  end
+
+  def test_an_event_outside_any_operation
+    dropped = 0
+    exporting do |sub|
+      Trace.event("lonely.event")
+      dropped = sub.events_dropped
+    end
+    assert_equal(1, dropped)
+  end
+
+  # The export's own HTTP request is made in Trace.quiet: a recorder in
+  # the same tasks sees the operation, not the export.
+  def test_the_export_is_not_traced
+    records = Trace::Testing.record do
+      exporting { |_| Trace.span("seen.op", empty) { |_| nil } }
+    end
+    assert_true(records.any? { |r| r.name == "seen.op" })
+    assert_false(records.any? { |r| r.name == "http.client.request" })
+  end
+
+  def test_from_env
+    env = {"OTEL_SERVICE_NAME" => "shop", "OTEL_EXPORTER_OTLP_ENDPOINT" => "http://collector:4318/",
+           "OTEL_TRACES_SAMPLER" => "traceidratio", "OTEL_TRACES_SAMPLER_ARG" => "0.25",
+           "OTEL_RESOURCE_ATTRIBUTES" => "deployment.environment=prod,team=a%20b"}
+    sub = OTel::Subscriber.from_env(env, warn: ->(m: String) { nil })
+    assert_false(sub.nil?)
+    if (got = sub)
+      assert_equal("TraceIdRatioBased{0.25}", got.sampler.description)
+    end
+    assert_nil(OTel::Subscriber.from_env({"OTEL_SDK_DISABLED" => "TRUE"}))
+    assert_raise(ArgumentError) { OTel::Subscriber.from_env({"OTEL_EXPORTER_OTLP_PROTOCOL" => "grpc"}) }
+    assert_equal({"deployment.environment" => "prod", "team" => "a b"}, OTel::Subscriber.pairs("deployment.environment=prod, team=a%20b"))
+  end
+end
