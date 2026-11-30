@@ -17,6 +17,20 @@ require "uri"
 # without their values, and no result carries them. Redirects are not
 # followed, so they never go to another origin: a 3xx is a failure, not
 # retried.
+#
+# `prepare` is called on each attempt with the request to send (the
+# POST, its body, `Content-Type` and the headers) and returns the
+# request that is sent: a retry is prepared again, over the same body,
+# so a signature with the time in it (AWS's SigV4) is fresh on each
+# attempt. It runs in the task that exports (the batch's). A `prepare`
+# that raises fails the export without a retry, the exception's class
+# as the reason; what it adds never shows in [#inspect] or a result.
+#
+# ```
+# signed = OTel::Exporter.new("https://collector.example/v1/traces",
+#                             prepare: ->(r: HTTP::Client::Request) { r.header("x-signed", "yes") })
+# signed.inspect   # => "#<OTel::Exporter https://collector.example/v1/traces headers: [] prepared>"
+# ```
 class Exporter
   include Shareable
 
@@ -34,6 +48,20 @@ class Exporter
   @retries: Int
   @backoff: Duration
   @client: HTTP::Client
+  @prepare: shareable (HTTP::Client::Request) -> HTTP::Client::Request
+  @prepared: Bool
+
+  # :nodoc:
+  # A `prepare` that raised: its class, as the result's reason.
+  class PrepareError < StandardError
+    @reason: String
+
+    def initialize(@reason: String)
+      super("prepare raised #{@reason}")
+    end
+
+    def reason -> String = @reason
+  end
 
   # `endpoint` is the full URL (`http://localhost:4318/v1/traces`);
   # `timeout` bounds one export with its retries; `retries` is how many
@@ -41,14 +69,18 @@ class Exporter
   # twice that, and so on, each wait scaled by a random factor from 0.5
   # to 1.5 so that a fleet of programs does not retry in step (or what
   # `Retry-After` asks, when it fits). `tls` is what an `https` endpoint
-  # is trusted by.
+  # is trusted by; `prepare` makes each attempt's request (see
+  # [Exporter]).
   #
   # Raises [ArgumentError] for an endpoint that is not an absolute
   # `http` or `https` URL with a host, at start-up rather than at each
   # export (the message does not quote it).
   def initialize(@endpoint: String, @headers: Hash[String, String] = {}, *, @timeout: Duration = 10.seconds,
-                 @retries: Int = 3, @backoff: Duration = 1.second, tls: TLS::Config = TLS::Config.default)
+                 @retries: Int = 3, @backoff: Duration = 1.second, tls: TLS::Config = TLS::Config.default,
+                 prepare: (shareable (HTTP::Client::Request) -> HTTP::Client::Request)? = nil)
     Exporter.check_endpoint(@endpoint)
+    @prepared = !prepare.nil?
+    @prepare = prepare || ->(r: HTTP::Client::Request) { r }
     # (max_redirects: 0 returns a 3xx as it is.)
     @client = HTTP::Client.new(timeout: @timeout, max_body_bytes: 1_048_576, max_redirects: 0, tls: tls)
   end
@@ -64,10 +96,11 @@ class Exporter
     raise ArgumentError.new("the OTLP endpoint is not an http or https URL with a host") unless ok
   end
 
-  # The endpoint and the headers' names, never their values.
+  # The endpoint and the headers' names, never their values; `prepared`
+  # when a `prepare` is given (never what it adds).
   override def inspect -> String
     names = @headers.keys.sort.join(", ")
-    "#<OTel::Exporter #{@endpoint} headers: [#{names}]>"
+    "#<OTel::Exporter #{@endpoint} headers: [#{names}]#{@prepared ? " prepared" : ""}>"
   end
 
   override def to_s -> String = inspect
@@ -82,6 +115,7 @@ class Exporter
     end
     wait = @backoff
     attempt = 0
+    req = HTTP::Client::Request.post(@endpoint, body, "application/json", @headers)
     loop do
       attempt += 1
       left = limit - Time.monotonic
@@ -90,9 +124,7 @@ class Exporter
       after: Duration? = nil
       reason = ""
       begin
-        res = Task.timeout(left) do
-          @client.post(@endpoint, body: body, content_type: "application/json", headers: @headers)
-        end
+        res = Task.timeout(left) { @client.request(prepare(req)) }
         status = res.status
         # (The body is read and dropped: a collector's partial-success
         # message is not acted on, and the connection is kept.)
@@ -101,6 +133,8 @@ class Exporter
         reason = "status #{status}"
         after = Exporter.retry_after(res.headers["retry-after"])
         return Result.new(false, status, attempt, reason) unless RETRYABLE.include?(status)
+      rescue PrepareError => e
+        return Result.new(false, 0, attempt, e.reason)
       rescue Task::Timeout
         reason = "timeout"
       rescue HTTP::Client::TimeoutError
@@ -121,6 +155,19 @@ class Exporter
       return Result.new(false, status, attempt, reason) if Time.monotonic + pause >= limit
       Task.sleep(pause)
       wait = wait * 2
+    end
+  end
+
+  # :nodoc:
+  # `req` as `prepare` makes it; what it raises, as a [PrepareError] of
+  # its class (a timeout of the export's own is let through).
+  def prepare(req: HTTP::Client::Request) -> HTTP::Client::Request
+    begin
+      @prepare.call(req)
+    rescue Task::Timeout => t
+      raise t
+    rescue StandardError => e
+      raise PrepareError.new(e.class.name)
     end
   end
 
