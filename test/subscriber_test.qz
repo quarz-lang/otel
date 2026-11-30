@@ -423,6 +423,69 @@ class SubscriberTest < Test::Case
     assert_equal("00-#{s["traceId"].as_s}-#{s["spanId"].as_s}-01", got)
   end
 
+  # otel#28: `log_fields` gives the current operation's ids in lowercase
+  # hex: the ones exported and injected; in a task spawned inside the
+  # operation and in `Trace.quiet` within it too; `{}` outside any (the
+  # same hash each time) and for another subscriber.
+  def test_log_fields
+    got: Array[Hash[Symbol, Shareable]] = []
+    other = OTel::Subscriber.new(service_name: "other")
+    outside: Array[Hash[Symbol, Shareable]] = []
+    spans = exporting do |sub|
+      outside = [sub.log_fields, sub.log_fields]
+      Trace.span("log.op", empty) do |_|
+        got = got.push(sub.log_fields)
+        inner = Task.scope { |sc| sc.spawn { sub.log_fields }.await }
+        got = got.push(inner)
+        got = got.push(Trace.quiet { sub.log_fields })
+        got = got.push(other.log_fields)
+      end
+    end
+    s = named(spans, "log.op")
+    ids: Hash[Symbol, Shareable] = {trace_id: s["traceId"].as_s, span_id: s["spanId"].as_s}
+    assert_equal([ids, ids, ids], got[0...3])
+    assert_match(/\A[0-9a-f]{32}\z/, ids[:trace_id]?.to_s)
+    assert_match(/\A[0-9a-f]{16}\z/, ids[:span_id]?.to_s)
+    assert_equal(Hash[Symbol, Shareable].new, got[3])
+    assert_equal(Hash[Symbol, Shareable].new, outside[0])
+    assert_true(outside[0].equal?(outside[1]))
+  end
+
+  # An unsampled operation gives its ids (those its traceparent carries);
+  # one under an excluded request gives none, nor do its children.
+  def test_log_fields_unsampled_and_excluded
+    got: Hash[Symbol, Shareable] = {}
+    header = ""
+    exporting(OTel::Sampler::ParentBased.new(OTel::Sampler::AlwaysOff)) do |sub|
+      Trace.span("quiet.op", empty) do |span|
+        header = span.inject["traceparent"]? || ""
+        got = sub.log_fields
+      end
+    end
+    assert_equal("00-#{got[:trace_id]?}-#{got[:span_id]?}-00", header)
+    excluded: Array[Hash[Symbol, Shareable]] = []
+    exporting(exclude_paths: ["/healthz"]) do |sub|
+      Trace.span("http.server.request", server("/healthz"), kind: :server, extract: Hash[String, String].new) do |_|
+        excluded = excluded.push(sub.log_fields)
+        Trace.span("child.op", empty) { |_| excluded = excluded.push(sub.log_fields) }
+      end
+    end
+    assert_equal([Hash[Symbol, Shareable].new, Hash[Symbol, Shareable].new], excluded)
+  end
+
+  # A consumer that extracts its context (a job's attempt) gives the
+  # extracted trace's id, with a span id of its own.
+  def test_log_fields_of_an_extracted_operation
+    got: Hash[Symbol, Shareable] = {}
+    exporting do |sub|
+      tp = {"traceparent" => "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}
+      Trace.span("job.perform", empty, kind: :consumer, extract: tp) { |_| got = sub.log_fields }
+    end
+    assert_equal("4bf92f3577b34da6a3ce929d0e0e4736", got[:trace_id]?.to_s)
+    assert_false(got[:span_id]?.to_s == "00f067aa0ba902b7")
+    assert_match(/\A[0-9a-f]{16}\z/, got[:span_id]?.to_s)
+  end
+
   # Unsampled: nothing exported, and the decision still goes on (`-00`),
   # so a child's process follows it.
   def test_unsampled
