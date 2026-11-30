@@ -316,6 +316,47 @@ class ExporterTest < Test::Case
     end
   end
 
+  # AWS answers its errors as a `google.rpc.Status` in binary protobuf,
+  # under a JSON content type: the message is quoted, not the framing.
+  # Built by hand in AWS's shapes: a two-byte length (269), and a short
+  # one whose framing bytes happen to be valid UTF-8 (its 403).
+  def status(code: Int?, message: String) -> Bytes
+    out = Bytes::Builder.new
+    if (c = code)
+      out << Bytes.from([0x08, c])
+    end
+    m = message.to_bytes
+    n = m.size
+    out << (n < 128 ? Bytes.from([0x12, n]) : Bytes.from([0x12, (n & 0x7f) | 0x80, n >> 7]))
+    out << m
+    out.to_bytes
+  end
+
+  def test_a_protobuf_status_answer_quotes_its_message
+    long = "The OTLP API is supported with CloudWatch Logs as a Trace Segment Destination. Please enable the CloudWatch Logs destination for your traces using the UpdateTraceSegmentDestination API (https://docs.aws.amazon.com/xray/latest/api/API_UpdateTraceSegmentDestination.html)"
+    assert_equal(269, long.bytesize)
+    body = status(nil, long)
+    assert_equal("128d02", body.to_a[0...3].map { |b| "%02x" % b }.join)
+    answering(HTTP::Server::Response.bytes(body, "application/json", 400)) do |url|
+      assert_equal("status 400: #{long}", exporter(url).export("{}").reason)
+    end
+    short = status(7, "Authentication failed: invalid API key.")
+    answering(HTTP::Server::Response.bytes(short, "application/json", 403)) do |url|
+      assert_equal("status 403: Authentication failed: invalid API key.", exporter(url).export("{}").reason)
+    end
+    # Truncated (its length runs past the end): not a Status, shown as
+    # the bytes are.
+    cut = Bytes.from(body.to_a[0...40])
+    answering(HTTP::Server::Response.bytes(cut, "application/json", 400)) do |url|
+      reason = exporter(url).export("{}").reason
+      assert_true(reason.start_with?("status 400: ???The OTLP API"), reason)
+    end
+    # Text and JSON are not taken for one.
+    answering(HTTP::Server::Response.text("busy", 400)) do |url|
+      assert_equal("status 400: busy", exporter(url).export("{}").reason)
+    end
+  end
+
   def test_a_malformed_endpoint_is_refused_when_made
     ["", "localhost:4318", "ftp://h/v1/traces", "http:///v1/traces", "http://h:99999/", "/v1/traces"].each do |e|
       err = assert_raise(ArgumentError) { OTel::Exporter.new(e) }
