@@ -42,6 +42,7 @@ end
   - This follows W3C Trace Context's "Security Considerations" ("Information Exposure": keep `tracestate` out of requests to external systems) and its privacy section's trust boundaries. Incoming trace context is the listener's to refuse: `HTTP::Server.new(…, trust_trace_context: false)` (std, quarz-lang/quarz#1289; bezel passes it as `trust_trace_context:` on `Bezel.server`), with which the requests start traces of their own.
   - `OTEL_QUARZ_PROPAGATE_TO` is Quarz's own variable, comma-separated. Unset or empty means every host, so "no host" needs the keyword. A bad entry is warned about and left out, so a set variable with no valid entry propagates to no host. The keyword replaces the variable.
   - An IPv6 literal cannot be listed, since `:` is refused (no port); name such a host by its name.
+- **Trace ids in log records:** `Logger.new(STDOUT).with_fields { otel.log_fields }` gives a logger whose every record, written inside an operation, ends with `trace_id=… span_id=…` (lowercase hex). A trace viewer then shows a trace beside its log lines. An unsampled operation gives its ids too; an excluded request, or no operation, gives none.
 - **No flush at exit:** call `shutdown(grace)`, or run the subscriber as a service of the application.
 
 ## Exporting to AWS (CloudWatch and X-Ray)
