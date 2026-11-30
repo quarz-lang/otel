@@ -228,7 +228,7 @@ class Subscriber
              Time.monotonic, span_name, suppressed, injectable)
   end
 
-  def finish(token: Shareable?, payload: Trace::Payload, error: Exception?) -> Void
+  def finish(token: Shareable?, payload: Trace::Payload, error: Exception?)
     span = token.as?(Span)
     return nil if span.nil? || !span.sampled
     end_ns = span.now_ns
@@ -248,10 +248,9 @@ class Subscriber
     end
     @batch.add(OTLP::SpanData.new(span.trace_id, span.span_id, span.parent_id, span.name, span.kind, span.start_ns,
                                   end_ns, exported, span.events, failed))
-    nil
   end
 
-  def event(name: String, payload: Trace::Payload) -> Void
+  def event(name: String, payload: Trace::Payload)
     span = Trace.current(self).as?(Span)
     if span.nil?
       @events_dropped.update { |n| n + 1 }
@@ -275,7 +274,6 @@ class Subscriber
     else
       span.add_event(OTLP::EventData.new(span.now_ns, name, Mapping.event_attributes(name, attrs)))
     end
-    nil
   end
 
   # The current operation's ids, as fields for a log record: `trace_id`

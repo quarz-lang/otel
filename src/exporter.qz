@@ -115,7 +115,7 @@ class Exporter
   end
 
   # :nodoc:
-  def self.check_endpoint(endpoint: String) -> Void
+  def self.check_endpoint(endpoint: String)
     ok = begin
       u = URI.parse(endpoint)
       (u.scheme.downcase == "http" || u.scheme.downcase == "https") && !(u.host || "").empty?

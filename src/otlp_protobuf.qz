@@ -63,7 +63,7 @@ module OTLPProtobuf
   end
 
   # :nodoc:
-  def self.write_span(w: Protobuf::Writer, s: OTLP::SpanData) -> Void
+  def self.write_span(w: Protobuf::Writer, s: OTLP::SpanData)
     w.bytes(1, s.trace_id)
     w.bytes(2, s.span_id)
     if (p = s.parent_id)
@@ -77,7 +77,6 @@ module OTLPProtobuf
     s.events.each { |e| w.message(11, OTLPProtobuf.event_size(e)) { OTLPProtobuf.write_event(w, e) } }
     # Status.code = 3 (STATUS_CODE_ERROR)
     w.message(15, OTLPProtobuf.status_size) { w.varint(3, OTLP::STATUS_ERROR) } if s.error
-    nil
   end
 
   # :nodoc:
@@ -90,7 +89,7 @@ module OTLPProtobuf
   end
 
   # :nodoc:
-  def self.write_event(w: Protobuf::Writer, e: OTLP::EventData) -> Void
+  def self.write_event(w: Protobuf::Writer, e: OTLP::EventData)
     w.fixed64(1, e.time_ns)
     w.string(2, e.name)
     OTLPProtobuf.write_attributes(w, 3, e.attributes)
@@ -112,7 +111,7 @@ module OTLPProtobuf
   # :nodoc:
   # (A `while` rather than `each`: a nested message's checked block in an
   # `each` block pays for a frame per element, quarz#1285.)
-  def self.write_attributes(w: Protobuf::Writer, field: Int, attrs: Array[[String, OTLP::Value]]) -> Void
+  def self.write_attributes(w: Protobuf::Writer, field: Int, attrs: Array[[String, OTLP::Value]])
     i = 0
     while i < attrs.size
       kv = attrs[i]
@@ -123,7 +122,6 @@ module OTLPProtobuf
       end
       i += 1
     end
-    nil
   end
 
   # :nodoc:
@@ -152,7 +150,7 @@ module OTLPProtobuf
   end
 
   # :nodoc:
-  def self.write_value(w: Protobuf::Writer, v: OTLP::Value) -> Void
+  def self.write_value(w: Protobuf::Writer, v: OTLP::Value)
     case v
     in Array => _
       a = v.as(Array[OTLP::Scalar])
@@ -161,7 +159,6 @@ module OTLPProtobuf
       end
     else OTLPProtobuf.write_scalar(w, v.as(OTLP::Scalar))
     end
-    nil
   end
 
   # :nodoc:
@@ -175,13 +172,12 @@ module OTLPProtobuf
   end
 
   # :nodoc:
-  def self.write_scalar(w: Protobuf::Writer, v: OTLP::Scalar) -> Void
+  def self.write_scalar(w: Protobuf::Writer, v: OTLP::Scalar)
     case v
     in String => s then w.string(1, s)
     in Bool => b then w.bool(2, b)
     in Int => i then w.varint(3, i)
     in Float => f then w.double(4, f)
     end
-    nil
   end
 end
