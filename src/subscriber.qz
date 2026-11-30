@@ -289,9 +289,9 @@ class Subscriber
   #
   # A task spawned inside an operation is in it ([Task::Local]'s bindings
   # are copied at the spawn), as is code in [Trace.quiet] within one.
-  # With std's `Logger#with_fields` (quarz-lang/quarz#1302, coming),
-  # every record a logger writes carries them; until then, a call can
-  # pass them as its fields (`log.info("done", **otel.log_fields)`):
+  # With std's `Logger#with_fields`, every record a logger writes carries
+  # them (`Logger.new(STDOUT).with_fields { otel.log_fields }`); a single
+  # call can pass them as its fields (`log.info("done", **otel.log_fields)`):
   #
   # ```
   # otel = OTel::Subscriber.new(service_name: "shop")
