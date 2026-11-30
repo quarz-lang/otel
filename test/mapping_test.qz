@@ -81,6 +81,65 @@ class MappingTest < Test::Case
     assert_equal("committed", value(out, "pg.transaction.outcome"))
   end
 
+  # divider's payloads, built by hand (otel does not depend on divider):
+  # EnqueueEvent's and PerformEvent's attributes.
+  def divider_enqueue(count: Int, id: Int?) -> Hash[String, Trace::Value]
+    h: Hash[String, Trace::Value] = {"job" => "MailJob", "queue" => "mail", "count" => count, "unique" => false}
+    (i = id) ? h.put("id", i).put("duplicate", false) : h
+  end
+
+  def divider_perform(outcome: String, error: String? = nil) -> Hash[String, Trace::Value]
+    h: Hash[String, Trace::Value] = {"job" => "MailJob", "queue" => "mail", "id" => 42, "attempt" => 2, "outcome" => outcome}
+    (e = error) ? h.put("error", e).put("retry_in_ms", 16000) : h
+  end
+
+  def test_divider_enqueue
+    one = OTel::Mapping.attributes("divider.enqueue", divider_enqueue(1, 42))
+    assert_equal(["messaging.system", "messaging.operation.type", "messaging.operation.name", "messaging.destination.name",
+                  "messaging.message.id", "divider.job", "divider.unique", "divider.duplicate"], names(one))
+    assert_equal("divider", value(one, "messaging.system"))
+    assert_equal("send", value(one, "messaging.operation.type"))
+    # The id as a string, as the conventions type it.
+    assert_true(one.any? { |kv| kv[0] == "messaging.message.id" && kv[1].is_a?(String) })
+    # A batch's count only above 1 (not on a single message).
+    many = OTel::Mapping.attributes("divider.enqueue", divider_enqueue(3, nil))
+    assert_equal("3", value(many, "messaging.batch.message_count"))
+    assert_false(names(one).include?("messaging.batch.message_count"))
+    assert_equal("send mail", OTel::Mapping.span_name("divider.enqueue", divider_enqueue(1, 42), nil))
+  end
+
+  def test_divider_perform
+    out = OTel::Mapping.attributes("divider.perform", divider_perform("failed", "ArgumentError"))
+    assert_equal(["messaging.system", "messaging.operation.type", "messaging.operation.name", "messaging.destination.name",
+                  "messaging.message.id", "divider.job", "divider.attempt", "divider.outcome", "divider.retry_in_ms"], names(out))
+    assert_equal("process", value(out, "messaging.operation.type"))
+    # The error's class is the outcome's, not an attribute of its own.
+    assert_false(names(out).include?("error"))
+    assert_equal("process mail", OTel::Mapping.span_name("divider.perform", divider_perform("completed"), nil))
+  end
+
+  def test_divider_outcomes
+    failed = OTel::Mapping.outcome("divider.perform", divider_perform("failed", "ArgumentError"), nil)
+    assert_equal("true ArgumentError", "#{failed[0]} #{failed[1]}")
+    discarded = OTel::Mapping.outcome("divider.perform", divider_perform("discarded", "Divider::Discard"), nil)
+    assert_equal("true Divider::Discard", "#{discarded[0]} #{discarded[1]}")
+    ["completed", "snoozed", "cancelled"].each do |o|
+      r = OTel::Mapping.outcome("divider.perform", divider_perform(o), nil)
+      assert_equal("false -", "#{r[0]} #{r[1] || "-"}", o)
+    end
+    # A worker's own cancellation reaches finish as Task::Cancelled: the
+    # cancellation rule, unset and `cancelled`.
+    stopped = OTel::Mapping.outcome("divider.perform", divider_perform("completed"), Task::Cancelled.new)
+    assert_equal("false - true", "#{stopped[0]} #{stopped[1] || "-"} #{stopped[2]}")
+  end
+
+  # A false value is exported, not dropped as an absence.
+  def test_a_false_value_is_kept
+    out = OTel::Mapping.attributes("divider.enqueue", divider_enqueue(1, 42))
+    assert_equal("false", value(out, "divider.unique"))
+    assert_equal("false", value(out, "divider.duplicate"))
+  end
+
   def test_events
     w: Hash[String, Trace::Value] = {"waited_ms" => 120, "size" => 4}
     assert_equal(["pg.pool.waited_ms", "pg.pool.size"], names(OTel::Mapping.event_attributes("pg.pool.wait", w)))

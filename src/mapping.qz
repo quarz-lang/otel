@@ -16,7 +16,10 @@
 module Mapping
   # One attribute of a row: the convention's name, the payload's key it
   # comes from, and how (`:as_is`; `:http_version`, `HTTP/1.1` → `1.1`;
-  # `:positive`, only when above 0; `:extended_only`, only when the
+  # `:positive`, only when above 0; `:above_one`, only when above 1 (a
+  # batch's count: the conventions set it on batch operations only);
+  # `:as_string`, the value as text (an id the conventions type as a
+  # string); `:extended_only`, only when the
   # payload's `protocol` is `extended`, or always when the subscriber
   # was made with `simple_statements: true`; `:url_full`, the client's
   # `scheme://host[:port]/path`, the port only when not the scheme's
@@ -70,8 +73,32 @@ module Mapping
     Attr.new("pg.transaction.outcome", "outcome", :as_is)
   ])
 
+  # divider's (messaging: `divider` is an implementation-specific
+  # `messaging.system`, which the conventions allow).
+  DIVIDER_ENQUEUE = Row.new([["messaging.system", "divider"], ["messaging.operation.type", "send"],
+                             ["messaging.operation.name", "enqueue"]], [
+    Attr.new("messaging.destination.name", "queue", :as_is),
+    Attr.new("messaging.message.id", "id", :as_string),
+    Attr.new("messaging.batch.message_count", "count", :above_one),
+    Attr.new("divider.job", "job", :as_is),
+    Attr.new("divider.scheduled_in_ms", "scheduled_in_ms", :as_is),
+    Attr.new("divider.unique", "unique", :as_is),
+    Attr.new("divider.duplicate", "duplicate", :as_is)
+  ])
+
+  DIVIDER_PERFORM = Row.new([["messaging.system", "divider"], ["messaging.operation.type", "process"],
+                             ["messaging.operation.name", "perform"]], [
+    Attr.new("messaging.destination.name", "queue", :as_is),
+    Attr.new("messaging.message.id", "id", :as_string),
+    Attr.new("divider.job", "job", :as_is),
+    Attr.new("divider.attempt", "attempt", :as_is),
+    Attr.new("divider.outcome", "outcome", :as_is),
+    Attr.new("divider.retry_in_ms", "retry_in_ms", :as_is)
+  ])
+
   # The operations' rows, by the name `Trace.span` was given.
   OPERATIONS = {"http.server.request" => HTTP_SERVER, "http.client.request" => HTTP_CLIENT,
+                "divider.enqueue" => DIVIDER_ENQUEUE, "divider.perform" => DIVIDER_PERFORM,
                 "pg.query" => PG_QUERY, "pg.connect" => PG_CONNECT, "pg.transaction" => PG_TRANSACTION}
 
   # The events' rows. `http.server.route` and `bezel.action` change the
@@ -115,8 +142,11 @@ module Mapping
   def self.apply(row: Row, attrs: Hash[String, Trace::Value], simple_statements: Bool = false) -> Array[[String, OTLP::Value]]
     out: Array[[String, OTLP::Value]] = row.constants
     row.attrs.each do |a|
-      if (v = Mapping.value(a, attrs, simple_statements))
-        out = out.push([a.convention, v])
+      # (A nil check, not a truth test: `false` is a value.)
+      v = Mapping.value(a, attrs, simple_statements)
+      unless v.nil?
+        kv: [String, OTLP::Value] = [a.convention, v]
+        out = out.push(kv)
       end
     end
     out
@@ -130,6 +160,10 @@ module Mapping
     when :http_version
       text = v.to_s
       text.start_with?("HTTP/") ? text[5..] : text
+    when :above_one
+      (n = v.as?(Int)) && n > 1 ? n : nil
+    when :as_string
+      v.to_s
     when :positive
       (n = v.as?(Int)) && n > 0 ? n : nil
     when :extended_only
@@ -159,13 +193,16 @@ module Mapping
 
   # The span's name: `{method} {route}` (or `{method}`) for an HTTP
   # server, `{method}` for a client, `{command} {database}` (or
-  # `{command}`) for a query; else the operation's name.
+  # `{command}`) for a query, `send {queue}` and `process {queue}` for
+  # divider's enqueue and perform; else the operation's name.
   def self.span_name(name: String, attrs: Hash[String, Trace::Value], route: String?) -> String
     case name
     when "http.server.request"
       m = attrs["method"]?.to_s
       (r = route) ? "#{m} #{r}" : m
     when "http.client.request" then attrs["method"]?.to_s
+    when "divider.enqueue" then "send #{attrs["queue"]?}"
+    when "divider.perform" then "process #{attrs["queue"]?}"
     when "pg.query"
       c = attrs["command"]?
       d = attrs["database"]?
@@ -182,7 +219,11 @@ module Mapping
   # - else an HTTP server's 5xx (the handler's class when the server
   #   reported one, else the status) or a client's 4xx or 5xx (the
   #   status);
-  # - else a query's or a connection's SQLSTATE.
+  # - else a query's or a connection's SQLSTATE;
+  # - else a divider attempt whose outcome is `failed` or `discarded`
+  #   (the job's exception's class, from the payload's `error`: the
+  #   attempt rescued it). `snoozed` is not an error; a cancellation the
+  #   operator asked for (`cancelled`, without an exception) neither.
   def self.outcome(name: String, attrs: Hash[String, Trace::Value], error: Exception?) -> [Bool, String?, Bool]
     if (e = error)
       return [false, nil, true] if e.is_a?(Task::Cancelled)
@@ -202,6 +243,11 @@ module Mapping
     when "pg.query", "pg.connect"
       if (code = attrs["sqlstate"]?.as?(String))
         return [true, code, false]
+      end
+    when "divider.perform"
+      o = attrs["outcome"]?.to_s
+      if o == "failed" || o == "discarded"
+        return [true, (attrs["error"]?.as?(String)) || o, false]
       end
     end
     [false, nil, false]
