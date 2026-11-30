@@ -23,11 +23,12 @@ class Span
   @events: Atom[Array[OTLP::EventData]]
   @error_class: Atom[String?]
   @suppressed: Bool
+  @injectable: Bool
 
   # :nodoc:
   def initialize(@trace_id: Bytes, @span_id: Bytes, @parent_id: Bytes?, @sampled: Bool, @tracestate: String?,
                  @operation: String, @kind: Int, @start_ns: Int, @start_mono: Duration, name: String,
-                 @suppressed: Bool = false)
+                 @suppressed: Bool = false, @injectable: Bool = true)
     @name = Atom[String].new(name)
     @attributes = Atom[Array[[String, OTLP::Value]]].new([])
     @events = Atom[Array[OTLP::EventData]].new([])
@@ -38,6 +39,11 @@ class Span
   # `exclude_paths`): unsampled, and so is every span under it, whatever
   # the sampler.
   def suppressed -> Bool = @suppressed
+
+  # Whether the span's trace headers may be given to the request it
+  # makes: false for a client request to a host outside
+  # [Subscriber]'s `propagate_to`.
+  def injectable -> Bool = @injectable
 
   # The trace's id (16 bytes).
   def trace_id -> Bytes = @trace_id
