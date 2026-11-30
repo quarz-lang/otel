@@ -278,6 +278,35 @@ class Subscriber
     nil
   end
 
+  # The current operation's ids, as fields for a log record: `trace_id`
+  # and `span_id` in lowercase hex (32 and 16 characters, OpenTelemetry's
+  # log data model), for the operation this subscriber recorded that the
+  # current task is in. An unsampled operation gives its ids too: they
+  # tie one request's lines together across services, whether or not
+  # its trace was kept. An operation under an excluded request
+  # (`exclude_paths`) gives none, and so does a task in no operation:
+  # `{}`, the same hash each time.
+  #
+  # A task spawned inside an operation is in it ([Task::Local]'s bindings
+  # are copied at the spawn), as is code in [Trace.quiet] within one.
+  # With std's `Logger#with_fields` (quarz-lang/quarz#1302, coming),
+  # every record a logger writes carries them; until then, a call can
+  # pass them as its fields (`log.info("done", **otel.log_fields)`):
+  #
+  # ```
+  # otel = OTel::Subscriber.new(service_name: "shop")
+  # otel.log_fields   # => {}
+  # ```
+  def log_fields -> Hash[Symbol, Shareable]
+    span = Trace.current(self).as?(Span)
+    return NO_LOG_FIELDS if span.nil? || span.suppressed
+    {trace_id: span.trace_id.hex, span_id: span.span_id.hex}
+  end
+
+  # :nodoc:
+  # What [#log_fields] gives outside an operation.
+  NO_LOG_FIELDS = Hash[Symbol, Shareable].new
+
   def inject(token: Shareable?) -> Hash[String, String]
     span = token.as?(Span)
     return {} if span.nil? || !@tracecontext || !span.injectable
