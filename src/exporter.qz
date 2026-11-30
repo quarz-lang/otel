@@ -1,8 +1,9 @@
 require "http"
 require "uri"
 
-# Sends encoded batches to an OTLP/HTTP endpoint (`…/v1/traces`) as
-# `application/json`, retrying what the specification calls retryable
+# Sends encoded batches to an OTLP/HTTP endpoint (`…/v1/traces`), as
+# `application/json` ([OTLP.encode]) or, with `protocol: :protobuf`,
+# `application/x-protobuf` ([OTLPProtobuf.encode]), retrying what the specification calls retryable
 # (429, 502, 503, 504, and a connection that failed or timed out) with
 # exponential backoff with jitter within the export timeout, and
 # honouring a `Retry-After` given in seconds. Anything else is not
@@ -57,6 +58,11 @@ class Exporter
   @client: HTTP::Client
   @prepare: shareable (HTTP::Client::Request) -> HTTP::Client::Request
   @prepared: Bool
+  @protocol: Symbol
+
+  # The protocols an exporter speaks: OTLP/HTTP's `http/json` and
+  # `http/protobuf` (gRPC is not spoken).
+  PROTOCOLS = [:json, :protobuf]
 
   # :nodoc:
   # A `prepare` that raised: its class, as the result's reason.
@@ -77,19 +83,32 @@ class Exporter
   # to 1.5 so that a fleet of programs does not retry in step (or what
   # `Retry-After` asks, when it fits). `tls` is what an `https` endpoint
   # is trusted by; `prepare` makes each attempt's request (see
-  # [Exporter]).
+  # [Exporter]); `protocol` is one of [PROTOCOLS].
   #
   # Raises [ArgumentError] for an endpoint that is not an absolute
   # `http` or `https` URL with a host, at start-up rather than at each
-  # export (the message does not quote it).
+  # export (the message does not quote it), and for another protocol.
   def initialize(@endpoint: String, @headers: Hash[String, String] = {}, *, @timeout: Duration = 10.seconds,
                  @retries: Int = 3, @backoff: Duration = 1.second, tls: TLS::Config = TLS::Config.default,
-                 prepare: (shareable (HTTP::Client::Request) -> HTTP::Client::Request)? = nil)
+                 prepare: (shareable (HTTP::Client::Request) -> HTTP::Client::Request)? = nil,
+                 @protocol: Symbol = :json)
     Exporter.check_endpoint(@endpoint)
+    raise ArgumentError.new("otel: protocol #{@protocol.inspect} is not one of #{PROTOCOLS.inspect}") unless PROTOCOLS.include?(@protocol)
     @prepared = !prepare.nil?
     @prepare = prepare || ->(r: HTTP::Client::Request) { r }
     # (max_redirects: 0 returns a 3xx as it is.)
     @client = HTTP::Client.new(timeout: @timeout, max_body_bytes: 1_048_576, max_redirects: 0, tls: tls)
+  end
+
+  # The protocol: `:json` or `:protobuf`.
+  def protocol -> Symbol = @protocol
+
+  # The `Content-Type` of a request in the protocol.
+  def content_type -> String = @protocol == :protobuf ? "application/x-protobuf" : "application/json"
+
+  # The request body of `spans` in the protocol.
+  def encode(resource: Array[[String, OTLP::Value]], scope: String, spans: Array[OTLP::SpanData]) -> String | Bytes
+    @protocol == :protobuf ? OTLPProtobuf.encode(resource, scope, spans) : OTLP.encode(resource, scope, spans)
   end
 
   # :nodoc:
@@ -115,14 +134,14 @@ class Exporter
   # POSTs `body` (an OTLP JSON request), within the timeout, given as a
   # deadline on [Time.monotonic] (`deadline`, when a shutdown's grace is
   # shorter, else now plus the timeout).
-  def export(body: String, deadline: Duration? = nil) -> Result
+  def export(body: String | Bytes, deadline: Duration? = nil) -> Result
     limit = Time.monotonic + @timeout
     if (d = deadline) && d < limit
       limit = d
     end
     wait = @backoff
     attempt = 0
-    req = HTTP::Client::Request.post(@endpoint, body, "application/json", @headers)
+    req = HTTP::Client::Request.post(@endpoint, body, content_type, @headers)
     loop do
       attempt += 1
       left = limit - Time.monotonic

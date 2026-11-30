@@ -154,9 +154,9 @@ class Batch
       failed(batch.size, "the shutdown's grace ran out")
       return
     end
-    body = OTLP.encode(@resource, @scope, batch)
+    body = @exporter.encode(@resource, @scope, batch)
     bound = @max_export_bytes
-    if !bound.nil? && body.bytesize > bound
+    if !bound.nil? && Batch.size_of(body) > bound
       if batch.size == 1
         @counts.update { |c| c.with(dropped_too_large: c.dropped_too_large + 1) }
         warn_once("too large", "otel: a span alone is over max_export_bytes; such spans are dropped")
@@ -175,6 +175,15 @@ class Batch
       @counts.update { |c| c.with(exported: c.exported + batch.size) }
     else
       failed(batch.size, result.reason)
+    end
+  end
+
+  # :nodoc:
+  # An encoded body's bytes, whichever the protocol.
+  def self.size_of(body: String | Bytes) -> Int
+    case body
+    in String => s then s.bytesize
+    in Bytes => b then b.size
     end
   end
 

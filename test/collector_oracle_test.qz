@@ -1,0 +1,140 @@
+require "test"
+
+# The oracle for the hand-written protobuf messages: one batch sent to a
+# real OpenTelemetry Collector as JSON and as protobuf, and the
+# collector's `file` exporter's output compared span for span. No
+# `.proto` is compiled here, so a third party's reading is what says the
+# bytes mean what the JSON means.
+#
+# Opt-in: OTEL_TEST_COLLECTOR names an `otelcol` binary (the core
+# distribution, with the otlp receiver and the file exporter). Without
+# it the test is omitted; CI does not run it.
+#
+# The batch has a span shaped as each row of the mapping gives it: an
+# HTTP server request (an error page's, with bezel's events), an HTTP
+# client call, a PostgreSQL query, connection and transaction, divider's
+# enqueue and attempt (failed and retried), a cancelled operation, and
+# attributes of every type: strings, ints (a
+# negative one), bools, a float, an array.
+class CollectorOracleTest < Test::Case
+  def trace -> Bytes = Bytes.from_hex("4bf92f3577b34da6a3ce929d0e0e4736")
+
+  def id(n: Int) -> Bytes = Bytes.from_hex("00f067aa0ba902%02x" % n)
+
+  def s(n: Int, name: String, kind: Int, parent: Int?, attrs: Array[[String, OTel::OTLP::Value]],
+        events: Array[OTel::OTLP::EventData] = [], error: Bool = false) -> OTel::OTLP::SpanData
+    t0 = 1796009928998000000
+    OTel::OTLP::SpanData.new(trace, id(n), parent.nil? ? nil : id(parent.as(Int)), name, kind, t0 + n * 1000, t0 + n * 1000 + 500,
+                             attrs, events, error)
+  end
+
+  def batch -> Array[OTel::OTLP::SpanData]
+    tags: Array[OTel::OTLP::Scalar] = ["blue", "green"]
+    mixed: Array[OTel::OTLP::Scalar] = ["a", 2, true]
+    [s(1, "GET /items/{id}", OTel::OTLP::KIND_SERVER, nil,
+       [["http.request.method", "GET"], ["url.path", "/items/1"], ["url.scheme", "http"], ["network.protocol.version", "1.1"],
+        ["client.address", "127.0.0.1"], ["http.response.status_code", 500], ["http.route", "/items/{id}"],
+        ["code.function.name", "Shop::ApiController#show"], ["error.type", "ArgumentError"]],
+       [OTel::OTLP::EventData.new(1796009928998001100, "bezel.error", [["exception.type", "ArgumentError"], ["http.response.status_code", 500]])],
+       true),
+     s(2, "GET", OTel::OTLP::KIND_CLIENT, 1,
+       [["http.request.method", "GET"], ["server.address", "127.0.0.1"], ["server.port", 4100], ["url.full", "http://127.0.0.1:4100/echo"],
+        ["http.response.status_code", 200]]),
+     s(3, "SELECT shop", OTel::OTLP::KIND_CLIENT, 1,
+       [["db.system.name", "postgresql"], ["db.namespace", "shop"], ["db.query.text", "SELECT \"id\" FROM \"items\" WHERE \"id\" = $1"],
+        ["db.operation.name", "SELECT"], ["server.address", "127.0.0.1"], ["server.port", 5432], ["db.response.returned_rows", 1]]),
+     s(4, "pg.connect", OTel::OTLP::KIND_CLIENT, 1, [["db.system.name", "postgresql"], ["db.namespace", "shop"]]),
+     s(5, "pg.transaction", OTel::OTLP::KIND_INTERNAL, 1, [["db.system.name", "postgresql"]],
+       [OTel::OTLP::EventData.new(1796009928998005100, "pg.pool.wait", [["pg.pool.waited_ms", 3], ["pg.pool.size", 5]])]),
+     s(6, "send default", OTel::OTLP::KIND_PRODUCER, 1,
+       [["messaging.system", "divider"], ["messaging.operation.type", "send"], ["messaging.destination.name", "default"],
+        ["messaging.message.id", "42"], ["divider.job", "Shop::Jobs::RecordVisit"], ["divider.unique", false], ["divider.duplicate", false]]),
+     s(7, "process default", OTel::OTLP::KIND_CONSUMER, 6,
+       [["messaging.system", "divider"], ["messaging.operation.type", "process"], ["divider.attempt", 1], ["divider.outcome", "failed"],
+        ["divider.retry_in_ms", 35000], ["error.type", "ArgumentError"]], [], true),
+     s(8, "cut.op", OTel::OTLP::KIND_INTERNAL, 1, [["cancelled", true]]),
+     s(9, "shapes", OTel::OTLP::KIND_INTERNAL, nil, [["tags", tags], ["mixed", mixed], ["delta", -12], ["empty", ""], ["ratio", 0.25]])]
+  end
+
+  def free_port -> Int
+    probe = TCPServer.new("127.0.0.1", 0)
+    port = probe.local_address.port
+    probe.close
+    port
+  end
+
+  # The spans the file exporter wrote for `service`, by span id.
+  def spans_of(lines: Array[String], service: String) -> Hash[String, JSON::Value]
+    out: Hash[String, JSON::Value] = {}
+    lines.each do |line|
+      next if line.strip.empty?
+      # (A line the exporter is still writing is read on a later pass.)
+      doc = begin
+        JSON.parse(line)
+      rescue JSON::ParseError
+        nil
+      end
+      next if doc.nil?
+      doc.as(JSON::Value)["resourceSpans"].as_a.each do |rs|
+        name = rs["resource"]["attributes"].as_a.find { |a| a["key"].as_s == "service.name" }
+        next if name.nil? || name.as(JSON::Value)["value"]["stringValue"].as_s != service
+        rs["scopeSpans"].as_a.each { |ss| ss["spans"].as_a.each { |sp| out = out.put(sp["spanId"].as_s, sp) } }
+      end
+    end
+    out
+  end
+
+  def test_json_and_protobuf_say_the_same
+    bin = ENV["OTEL_TEST_COLLECTOR"]?
+    omit("OTEL_TEST_COLLECTOR names no otelcol binary") if bin.nil?
+    dir = File.join(Dir.tmpdir, "otel-oracle-#{Process.pid}-#{Random.rand(1_000_000_000)}")
+    Dir.mkdir_p(dir)
+    port = free_port
+    out = File.join(dir, "spans.jsonl")
+    File.write(File.join(dir, "config.yaml"), "receivers:\n  otlp:\n    protocols:\n      http:\n        endpoint: 127.0.0.1:#{port}\n" +
+                                              "exporters:\n  file:\n    path: #{out}\n    flush_interval: 100ms\n" +
+                                              "service:\n  telemetry:\n    metrics:\n      level: none\n" +
+                                              "  pipelines:\n    traces:\n      receivers: [otlp]\n      exporters: [file]\n")
+    col = Process.spawn(bin.as(String), "--config=#{File.join(dir, "config.yaml")}", stdout: :null, stderr: :null)
+    begin
+      url = "http://127.0.0.1:#{port}/v1/traces"
+      json = OTel::Exporter.new(url, retries: 0, timeout: 2.seconds)
+      pb = OTel::Exporter.new(url, retries: 0, timeout: 2.seconds, protocol: :protobuf)
+      up = false
+      100.times do
+        break if up
+        up = json.export(OTel::OTLP.encode([["service.name", "warm-up"]], "otel", [])).sent
+        Task.sleep(100.ms) unless up
+      end
+      assert_true(up, "the collector did not come up")
+      r1 = json.export(json.encode([["service.name", "as-json"]], "otel", batch))
+      r2 = pb.export(pb.encode([["service.name", "as-protobuf"]], "otel", batch))
+      assert_true(r1.sent, r1.reason)
+      assert_true(r2.sent, r2.reason)
+      a: Hash[String, JSON::Value] = {}
+      b: Hash[String, JSON::Value] = {}
+      100.times do
+        none: Array[String] = []
+        lines = File.exist?(out) ? File.read(out).lines : none
+        a = spans_of(lines, "as-json")
+        b = spans_of(lines, "as-protobuf")
+        break if a.size == batch.size && b.size == batch.size
+        Task.sleep(100.ms)
+      end
+      assert_equal(batch.size, a.size)
+      assert_equal(batch.size, b.size)
+      a.each do |sid, span|
+        assert_equal(span, b[sid]?, sid)
+      end
+      # (And the collector read what we meant: a parent link, an
+      # error status, an event, a negative int, an array.)
+      root = a["00f067aa0ba90201"]
+      assert_equal(2, root["status"]["code"].as_i)
+      assert_equal("bezel.error", root["events"][0]["name"].as_s)
+      assert_equal("00f067aa0ba90206", a["00f067aa0ba90207"]["parentSpanId"].as_s)
+    ensure
+      col.signal(:TERM)
+      col.wait
+    end
+  end
+end

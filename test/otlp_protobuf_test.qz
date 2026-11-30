@@ -1,0 +1,208 @@
+require "test"
+
+# The protobuf encoding read back with the protobuf cog's Reader into
+# the JSON encoding's shape: the same request, field for field, for a
+# span of each kind (a root and children, events, an error, attributes
+# of every scalar but Float, an array, a negative int).
+class OTLPProtobufTest < Test::Case
+  def span(n: Int, kind: Int, parent: Bytes?, attrs: Array[[String, OTel::OTLP::Value]],
+           events: Array[OTel::OTLP::EventData] = [], error: Bool = false) -> OTel::OTLP::SpanData
+    OTel::OTLP::SpanData.new(Bytes.from_hex("0af7651916cd43dd8448eb211c80319c"), Bytes.from_hex("b7ad6b71692033%02x" % n), parent,
+                             "op #{n}", kind, 1796009928998293281 + n, 1796009928998415049 + n, attrs, events, error)
+  end
+
+  def spans -> Array[OTel::OTLP::SpanData]
+    root = Bytes.from_hex("b7ad6b7169203301")
+    arr: Array[OTel::OTLP::Scalar] = ["a", 2, true]
+    [span(1, OTel::OTLP::KIND_SERVER, nil, [["http.request.method", "GET"], ["http.response.status_code", 500]], [], true),
+     span(2, OTel::OTLP::KIND_CLIENT, root, [["db.system.name", "postgresql"], ["db.response.returned_rows", 0]]),
+     span(3, OTel::OTLP::KIND_PRODUCER, root, [["messaging.system", "divider"], ["divider.unique", false]]),
+     span(4, OTel::OTLP::KIND_CONSUMER, root, [["divider.attempt", -3], ["list", arr]]),
+     span(5, OTel::OTLP::KIND_INTERNAL, root, [],
+          [OTel::OTLP::EventData.new(1796009928998300000, "bezel.error", [["exception.type", "ArgumentError"]]),
+           OTel::OTLP::EventData.new(1796009928998300001, "pg.cancel", [])])]
+  end
+
+  def resource -> Array[[String, OTel::OTLP::Value]] = [["service.name", "shop"], ["deployment.environment", "test"]]
+
+  # The decoder, in the JSON encoding's words.
+  def request(r: Protobuf::Reader) -> Hash[String, Object]
+    rs: Array[Object] = []
+    while (f = r.next?)
+      rs = rs.push(resource_spans(r.message)) if f.number == 1
+    end
+    {"resourceSpans" => rs}
+  end
+
+  def resource_spans(r: Protobuf::Reader) -> Hash[String, Object]
+    out: Hash[String, Object] = {}
+    ss: Array[Object] = []
+    while (f = r.next?)
+      case f.number
+      when 1 then out = out.put("resource", {"attributes" => attributes_of(r.message, 1)})
+      when 2 then ss = ss.push(scope_spans(r.message))
+      end
+    end
+    out.put("scopeSpans", ss)
+  end
+
+  def scope_spans(r: Protobuf::Reader) -> Hash[String, Object]
+    out: Hash[String, Object] = {}
+    list: Array[Object] = []
+    while (f = r.next?)
+      case f.number
+      when 1
+        sc = r.message
+        sc.next?
+        out = out.put("scope", {"name" => sc.string})
+      when 2 then list = list.push(span_of(r.message))
+      end
+    end
+    out.put("spans", list)
+  end
+
+  def span_of(r: Protobuf::Reader) -> Hash[String, Object]
+    h: Hash[String, Object] = {}
+    attrs: Array[Object] = []
+    events: Array[Object] = []
+    while (f = r.next?)
+      case f.number
+      when 1 then h = h.put("traceId", r.bytes.hex)
+      when 2 then h = h.put("spanId", r.bytes.hex)
+      when 4 then h = h.put("parentSpanId", r.bytes.hex)
+      when 5 then h = h.put("name", r.string)
+      when 6 then h = h.put("kind", r.varint)
+      when 7 then h = h.put("startTimeUnixNano", r.fixed64.to_s)
+      when 8 then h = h.put("endTimeUnixNano", r.fixed64.to_s)
+      when 9 then attrs = attrs.push(key_value(r.message))
+      when 11 then events = events.push(event_of(r.message))
+      when 15
+        st = r.message
+        st.next?
+        h = h.put("status", {"code" => st.varint})
+      end
+    end
+    h = h.put("attributes", attrs) unless attrs.empty?
+    events.empty? ? h : h.put("events", events)
+  end
+
+  def event_of(r: Protobuf::Reader) -> Hash[String, Object]
+    h: Hash[String, Object] = {}
+    attrs: Array[Object] = []
+    while (f = r.next?)
+      case f.number
+      when 1 then h = h.put("timeUnixNano", r.fixed64.to_s)
+      when 2 then h = h.put("name", r.string)
+      when 3 then attrs = attrs.push(key_value(r.message))
+      end
+    end
+    attrs.empty? ? h : h.put("attributes", attrs)
+  end
+
+  def attributes_of(r: Protobuf::Reader, field: Int) -> Array[Object]
+    out: Array[Object] = []
+    while (f = r.next?)
+      out = out.push(key_value(r.message)) if f.number == field
+    end
+    out
+  end
+
+  def key_value(r: Protobuf::Reader) -> Hash[String, Object]
+    h: Hash[String, Object] = {}
+    while (f = r.next?)
+      case f.number
+      when 1 then h = h.put("key", r.string)
+      when 2 then h = h.put("value", any_value(r.message))
+      end
+    end
+    h
+  end
+
+  def any_value(r: Protobuf::Reader) -> Hash[String, Object]
+    f = r.next?.as(Protobuf::Field)
+    case f.number
+    when 1 then {"stringValue" => r.string}
+    when 2 then {"boolValue" => r.varint != 0}
+    when 3 then {"intValue" => r.varint.to_s}
+    when 4 then {"doubleValue" => OTel::OTLP.double(r.double)}
+    else
+      a = r.message
+      values: Array[Object] = []
+      while (g = a.next?)
+        values = values.push(any_value(a.message)) if g.number == 1
+      end
+      {"arrayValue" => {"values" => values}}
+    end
+  end
+
+  def test_the_protobuf_request_reads_back_as_the_json_one
+    pb = OTel::OTLPProtobuf.encode(resource, "otel", spans)
+    decoded = JSON.parse(JSON.generate(request(Protobuf::Reader.new(pb))))
+    json = JSON.parse(OTel::OTLP.encode(resource, "otel", spans))
+    assert_equal(json, decoded)
+    # (And it is smaller.)
+    assert_true(pb.size < OTel::OTLP.encode(resource, "otel", spans).bytesize)
+  end
+
+  # A Float value is a double (AnyValue field 4), its bits kept: NaN,
+  # -0.0 and the infinities read back bit for bit, and the request reads
+  # back as the JSON one ("NaN", "Infinity" as proto3's JSON spells them).
+  def test_float_attributes
+    values = [0.5, -0.0, 0.1, Float::INFINITY, -Float::INFINITY, Float.from_bits(0x7ff8_0000_0000_0001)]
+    attrs: Array[[String, OTel::OTLP::Value]] = []
+    values.each_with_index do |v, i|
+      kv: [String, OTel::OTLP::Value] = ["f#{i}", v]
+      attrs = attrs.push(kv)
+    end
+    spans = [span(9, OTel::OTLP::KIND_INTERNAL, nil, attrs)]
+    pb = OTel::OTLPProtobuf.encode(resource, "otel", spans)
+    # The bits: each attribute's double as written.
+    assert_equal(values.map(&:to_bits), span_doubles(pb))
+    decoded = JSON.parse(JSON.generate(request(Protobuf::Reader.new(pb))))
+    assert_equal(JSON.parse(OTel::OTLP.encode(resource, "otel", spans)), decoded)
+  end
+
+  # The first message field `n` under `r` (the others skipped).
+  def inner(r: Protobuf::Reader, n: Int) -> Protobuf::Reader
+    while (f = r.next?)
+      return r.message if f.number == n
+      r.skip
+    end
+    raise ArgumentError.new("no field #{n}")
+  end
+
+  # The bits of each double attribute of the request's first span:
+  # ExportTraceServiceRequest 1 > ResourceSpans 2 > ScopeSpans 2 > Span,
+  # its attributes 9 > KeyValue 2 > AnyValue 4.
+  def span_doubles(pb: Bytes) -> Array[Int]
+    sp = inner(inner(inner(Protobuf::Reader.new(pb), 1), 2), 2)
+    out: Array[Int] = []
+    while (f = sp.next?)
+      if f.number == 9
+        av = inner(sp.message, 2)
+        while (g = av.next?)
+          if g.number == 4
+            out = out.push(av.double.to_bits)
+          else
+            av.skip
+          end
+        end
+      else
+        sp.skip
+      end
+    end
+    out
+  end
+
+  # The protocol: the variable's values, the keyword, the content type.
+  def test_the_protocol
+    assert_equal(:json, OTel::Subscriber.protocol(nil))
+    assert_equal(:json, OTel::Subscriber.protocol(" http/json "))
+    assert_equal(:protobuf, OTel::Subscriber.protocol("http/protobuf"))
+    e = assert_raise(ArgumentError) { OTel::Subscriber.protocol("grpc") }
+    assert_match(/"grpc" is not supported/, e.message)
+    assert_raise(ArgumentError) { OTel::Exporter.new("http://127.0.0.1:1/v1/traces", protocol: :grpc) }
+    assert_equal("application/x-protobuf", OTel::Exporter.new("http://127.0.0.1:1/v1/traces", protocol: :protobuf).content_type)
+    assert_equal("application/json", OTel::Exporter.new("http://127.0.0.1:1/v1/traces").content_type)
+  end
+end
