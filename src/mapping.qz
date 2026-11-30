@@ -217,14 +217,16 @@ module Mapping
   #   `Task::Cancelled` (stopped, not failed: `cancelled` is set) or a
   #   `SystemExit` (the program chose to end); never its message;
   # - else an HTTP server's 5xx (the handler's class when the server
-  #   reported one, else the status) or a client's 4xx or 5xx (the
-  #   status);
+  #   reported one, else `known_class`, the class a library reported on
+  #   the span, bezel's error page's, else the status) or a client's 4xx
+  #   or 5xx (the status);
   # - else a query's or a connection's SQLSTATE;
   # - else a divider attempt whose outcome is `failed` or `discarded`
   #   (the job's exception's class, from the payload's `error`: the
   #   attempt rescued it). `snoozed` is not an error; a cancellation the
   #   operator asked for (`cancelled`, without an exception) neither.
-  def self.outcome(name: String, attrs: Hash[String, Trace::Value], error: Exception?) -> [Bool, String?, Bool]
+  def self.outcome(name: String, attrs: Hash[String, Trace::Value], error: Exception?,
+                   known_class: String? = nil) -> [Bool, String?, Bool]
     if (e = error)
       return [false, nil, true] if e.is_a?(Task::Cancelled)
       return [false, nil, false] if e.is_a?(SystemExit)
@@ -234,7 +236,7 @@ module Mapping
     case name
     when "http.server.request"
       if (s = status) && s >= 500
-        return [true, (attrs["error"]?.as?(String)) || s.to_s, false]
+        return [true, (attrs["error"]?.as?(String)) || known_class || s.to_s, false]
       end
     when "http.client.request"
       if (s = status) && s >= 400

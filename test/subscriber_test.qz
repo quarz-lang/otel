@@ -14,6 +14,14 @@ end
 # The subscriber end to end: operations reported with Trace.span in this
 # program, exported by the subscriber's batch to a stand-in collector (an
 # HTTP::Server on a free port), and read back from the OTLP JSON it got.
+# What bezel's `bezel.error` event carries (Bezel::ErrorEvent's
+# attributes), for a test that does not depend on bezel.
+data ErrorPage(error_class: String, status: Int)
+  include Trace::Payload
+
+  def attributes -> Hash[String, Trace::Value] = {"class" => error_class, "status" => status}
+end
+
 class SubscriberTest < Test::Case
   # The subscriber is the program's for the test: its tests run one at a
   # time, and nothing else meanwhile, under `quarz test --parallel`.
@@ -243,6 +251,37 @@ class SubscriberTest < Test::Case
     assert_equal("200", attr(s, "http.response.status_code"))
     assert_equal("1.1", attr(s, "network.protocol.version"))
     assert_nil(s["status"]?)
+  end
+
+  # bezel's error page: the server span's `error.type` is the class its
+  # `bezel.error` event reports when the page is a 5xx (otel#12's
+  # decision), the status when no class came, and none for a 4xx page,
+  # which is not an error of the server's. The event stays an event.
+  def test_an_error_page_s_class
+    req = ->(status: Int, path: String) { HTTP::Server::RequestEvent.new("GET", path, "http", "HTTP/1.1", "127.0.0.1", status, nil, nil) }
+    spans = exporting do |_|
+      Trace.span("http.server.request", req.call(0, "/boom"), kind: :server, extract: Hash[String, String].new) do |span|
+        Trace.event("bezel.error", ErrorPage.new("ArgumentError", 500))
+        span.set(req.call(500, "/boom"))
+      end
+      Trace.span("http.server.request", req.call(0, "/bare"), kind: :server, extract: Hash[String, String].new) do |span|
+        span.set(req.call(503, "/bare"))
+      end
+      Trace.span("http.server.request", req.call(0, "/gone"), kind: :server, extract: Hash[String, String].new) do |span|
+        Trace.event("bezel.error", ErrorPage.new("Bezel::NotFound", 404))
+        span.set(req.call(404, "/gone"))
+      end
+    end
+    by_path = ->(path: String) { spans.find { |x| attr(x, "url.path") == path }.as(JSON::Value) }
+    boom = by_path.call("/boom")
+    assert_equal(2, boom["status"]["code"].as_i)
+    assert_equal("ArgumentError", attr(boom, "error.type"))
+    assert_equal("bezel.error", boom["events"][0]["name"].as_s)
+    bare = by_path.call("/bare")
+    assert_equal("503", attr(bare, "error.type"))
+    gone = by_path.call("/gone")
+    assert_nil(gone["status"]?)
+    assert_false(gone["attributes"].as_a.any? { |a| a["key"].as_s == "error.type" })
   end
 
   # An error: its class, never its message; a cancellation: not an error.
