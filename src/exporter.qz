@@ -10,7 +10,11 @@ require "uri"
 #
 # [#export] never raises: whatever goes wrong becomes a [Result] whose
 # reason is a short word or the exception's class, never its message
-# (which may quote the endpoint, credentials and all).
+# (which may quote the endpoint, credentials and all). A refused answer
+# (a status that is not 2xx) gives `status N`, followed by the start of
+# the answer's body ([ANSWER_BYTES] at most, on one line, control
+# characters replaced): the server's own words, why it refused, which
+# hold nothing of the request's headers.
 #
 # The headers (`OTEL_EXPORTER_OTLP_HEADERS`: an API key, often, in a
 # header of the vendor's choosing) are never shown: [#inspect] names them
@@ -41,6 +45,9 @@ class Exporter
   # The statuses retried (the specification's "retryable" list for
   # OTLP/HTTP).
   RETRYABLE = [429, 502, 503, 504]
+
+  # How much of a refused answer's body a result's reason quotes.
+  ANSWER_BYTES = 512
 
   @endpoint: String
   @headers: Hash[String, String]
@@ -126,11 +133,14 @@ class Exporter
       begin
         res = Task.timeout(left) { @client.request(prepare(req)) }
         status = res.status
-        # (The body is read and dropped: a collector's partial-success
-        # message is not acted on, and the connection is kept.)
-        res.body.drain(65_536)
-        return Result.new(true, status, attempt, "") if status >= 200 && status < 300
-        reason = "status #{status}"
+        if status >= 200 && status < 300
+          # (The body is read and dropped: a collector's partial-success
+          # message is not acted on, and the connection is kept.)
+          res.body.drain(65_536)
+          return Result.new(true, status, attempt, "")
+        end
+        said = Exporter.answer(res.body)
+        reason = said.empty? ? "status #{status}" : "status #{status}: #{said}"
         after = Exporter.retry_after(res.headers["retry-after"])
         return Result.new(false, status, attempt, reason) unless RETRYABLE.include?(status)
       rescue PrepareError => e
@@ -169,6 +179,36 @@ class Exporter
     rescue StandardError => e
       raise PrepareError.new(e.class.name)
     end
+  end
+
+  # :nodoc:
+  # The start of a refused answer's body, [ANSWER_BYTES] at most, as one
+  # line: text with its control characters (newlines included) made
+  # spaces and runs of them one, ` …` after it when the body went on;
+  # bytes that are not UTF-8 shown as ASCII, `?` for each other byte.
+  # The rest is read and dropped, so that the connection is kept.
+  def self.answer(body: HTTP::Body) -> String
+    got = Bytes::Builder.new
+    while got.size < ANSWER_BYTES
+      part = body.read_chunk(ANSWER_BYTES - got.size)
+      break if part.empty?
+      got << part
+    end
+    more = got.size == ANSWER_BYTES && !body.read_chunk(1).empty?
+    body.drain(65_536)
+    text = Exporter.one_line(got.to_bytes)
+    more && !text.empty? ? "#{text} …" : text
+  end
+
+  # :nodoc:
+  def self.one_line(bytes: Bytes) -> String
+    decoded = bytes.decode?
+    text = if decoded.nil?
+      bytes.to_a.map { |b| b >= 0x20 && b < 0x7f ? b.chr : "?" }.join
+    else
+      decoded
+    end
+    text.gsub(/[\x00-\x20\x7f]+/, " ").strip
   end
 
   # :nodoc:
