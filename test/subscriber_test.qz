@@ -26,7 +26,8 @@ class SubscriberTest < Test::Case
   # batch running, against a stand-in collector; then shuts it down (which
   # sends what is left) and gives the spans exported, as JSON objects.
   def exporting(sampler: OTel::Sampler = OTel::Sampler::ParentBased.new(OTel::Sampler::AlwaysOn),
-                simple_statements: Bool = false, &: (OTel::Subscriber) -> Void) -> Array[JSON::Value]
+                simple_statements: Bool = false, propagators: Array[Symbol] = [:tracecontext],
+                &: (OTel::Subscriber) -> Void) -> Array[JSON::Value]
     bodies = @bodies
     bodies.set([])
     server = HTTP::Server.new(HTTP.handler do |req|
@@ -37,7 +38,8 @@ class SubscriberTest < Test::Case
     Task.scope do |scope|
       scope.spawn { server.serve }
       sub = OTel::Subscriber.new(service_name: "shop", endpoint: "http://127.0.0.1:#{server.local_address.port}/v1/traces",
-                                 sampler: sampler, delay: 50.ms, simple_statements: simple_statements)
+                                 sampler: sampler, delay: 50.ms, simple_statements: simple_statements,
+                                 propagators: propagators)
       scope.spawn { sub.run }
       Trace.subscribe(sub)
       begin
@@ -111,6 +113,65 @@ class SubscriberTest < Test::Case
     fresh = named(spans, "fresh.op")
     assert_nil(fresh["parentSpanId"]?)
     assert_false(fresh["traceId"].as_s == named(spans, "outer.op")["traceId"].as_s)
+  end
+
+  # With `xray` among the propagators, X-Amzn-Trace-Id gives the parent
+  # when no valid traceparent came: a load balancer's (Root alone) a root
+  # span of its trace, sampled as a new trace; an SDK's its parent and
+  # decision; a valid traceparent wins. By default the header is ignored.
+  def test_xray_extract
+    root = "Root=1-67891233-abcdef012345678912345678"
+    sdk = "Root=1-5759e988-bd862e3fe1be46a994272793;Parent=53995c3f42cd8ad8"
+    remote = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+    spans = exporting(propagators: [:tracecontext, :xray]) do |_|
+      Trace.span("alb.op", empty, kind: :server, extract: {"x-amzn-trace-id" => "Self=1-67891233-12456789abcdef012345678;#{root}"}) { |_| nil }
+      Trace.span("sdk.op", empty, kind: :server, extract: {"x-amzn-trace-id" => "#{sdk};Sampled=1"}) { |_| nil }
+      Trace.span("unsampled.op", empty, kind: :server, extract: {"x-amzn-trace-id" => "#{sdk};Sampled=0"}) { |_| nil }
+      Trace.span("flag.op", empty, kind: :server, extract: {"x-amzn-trace-id" => "#{root};Sampled=0"}) { |_| nil }
+      Trace.span("both.op", empty, kind: :server, extract: {"traceparent" => remote, "x-amzn-trace-id" => sdk}) { |_| nil }
+      Trace.span("bad.op", empty, kind: :server, extract: {"traceparent" => "garbage", "x-amzn-trace-id" => sdk}) { |_| nil }
+    end
+    alb = named(spans, "alb.op")
+    assert_equal("67891233abcdef012345678912345678", alb["traceId"].as_s)
+    assert_nil(alb["parentSpanId"]?)
+    s = named(spans, "sdk.op")
+    assert_equal("5759e988bd862e3fe1be46a994272793", s["traceId"].as_s)
+    assert_equal("53995c3f42cd8ad8", s["parentSpanId"].as_s)
+    assert_false(spans.any? { |x| x["name"].as_s == "unsampled.op" })
+    # (Sampled without a Parent decides nothing: the sampler's always_on.)
+    assert_equal("67891233abcdef012345678912345678", named(spans, "flag.op")["traceId"].as_s)
+    assert_equal("0af7651916cd43dd8448eb211c80319c", named(spans, "both.op")["traceId"].as_s)
+    # An invalid traceparent: the X-Ray header is read.
+    assert_equal("53995c3f42cd8ad8", named(spans, "bad.op")["parentSpanId"].as_s)
+    plain = exporting do |_|
+      Trace.span("plain.op", empty, kind: :server, extract: {"x-amzn-trace-id" => sdk}) { |_| nil }
+    end
+    p = named(plain, "plain.op")
+    assert_nil(p["parentSpanId"]?)
+    assert_false(p["traceId"].as_s == "5759e988bd862e3fe1be46a994272793")
+  end
+
+  # OTEL_PROPAGATORS: the known ones in order, `none` for none, unknown
+  # ones warned about once and left out; unset or empty, tracecontext.
+  # Without tracecontext, traceparent is neither read nor written.
+  def test_propagators
+    warnings = Atom[Array[String]].new([])
+    warn: shareable (String) -> Void = ->(m: String) { warnings.update { |a| a.push(m) }; nil }
+    assert_equal([:tracecontext], OTel::Subscriber.propagators(nil, warn))
+    assert_equal([:tracecontext], OTel::Subscriber.propagators(" ", warn))
+    assert_equal([:tracecontext, :xray], OTel::Subscriber.propagators("tracecontext, XRay,tracecontext", warn))
+    assert_true(OTel::Subscriber.propagators("none", warn).empty?)
+    assert_equal(0, warnings.value.size)
+    assert_equal([:xray], OTel::Subscriber.propagators("baggage,xray,b3,baggage", warn))
+    assert_equal(["otel: OTEL_PROPAGATORS: baggage, b3 not supported (tracecontext, xray); left out"], warnings.value)
+    assert_raise(ArgumentError) { OTel::Subscriber.new(propagators: [:b3]) }
+    remote = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+    injected: Hash[String, String] = {"x" => "y"}
+    spans = exporting(propagators: [:xray]) do |_|
+      Trace.span("tp.op", empty, kind: :server, extract: {"traceparent" => remote}) { |span| injected = span.inject }
+    end
+    assert_nil(named(spans, "tp.op")["parentSpanId"]?)
+    assert_true(injected.empty?)
   end
 
   # tracestate: from extract beside a valid traceparent, carried to the

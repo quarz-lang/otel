@@ -18,9 +18,12 @@ require "trace"
 # `OTel::Subscriber.from_env` makes one from the `OTEL_*` variables.
 #
 # - **The parent** of an operation is the `traceparent` of the headers
-#   the library gave as `extract` when it gave them (a server; no valid
-#   `traceparent` there makes a new trace), else the task's current
-#   operation, else none: a new trace.
+#   the library gave as `extract` when it gave them (a server), else
+#   with `xray` among the propagators their `X-Amzn-Trace-Id` ([XRay]),
+#   else the task's current operation, else none: a new trace. Headers
+#   with neither valid make a new trace; an `X-Amzn-Trace-Id` with a
+#   `Root` and no `Parent` (a load balancer's) makes a root span in that
+#   trace.
 # - **Sampling** ([Sampler], `parentbased_always_on` by default): an
 #   unsampled operation records nothing but still passes its decision on
 #   ([#inject]).
@@ -42,6 +45,13 @@ class Subscriber
   @batch: Batch
   @events_dropped: Atom[Int]
   @simple_statements: Bool
+  @tracecontext: Bool
+  @xray: Bool
+
+  # The propagators known: W3C's `traceparent` and `tracestate`
+  # (extracted and injected), and X-Ray's `X-Amzn-Trace-Id` (extracted
+  # only).
+  PROPAGATORS = [:tracecontext, :xray]
 
   # A subscriber for `service_name`, exporting to `endpoint` (the full
   # URL: `…/v1/traces`) with `headers`; `resource` adds attributes to the
@@ -51,7 +61,11 @@ class Subscriber
   # signature per attempt). `simple_statements: true` exports a
   # PostgreSQL statement's text for the simple protocol too
   # (`db.query.text`), whose text may hold the values the program put in
-  # it: off by default.
+  # it: off by default. `propagators` are those of [PROPAGATORS] the
+  # subscriber reads and writes (`[:tracecontext]` by default; `[]` for
+  # none).
+  #
+  # Raises [ArgumentError] for a propagator it does not know.
   def initialize(*, service_name: String = "unknown_service:quarz",
                  endpoint: String = "http://localhost:4318/v1/traces", headers: Hash[String, String] = {},
                  sampler: Sampler = Sampler::ParentBased.new(Sampler::AlwaysOn), timeout: Duration = 10.seconds,
@@ -59,7 +73,13 @@ class Subscriber
                  resource: Array[[String, OTLP::Value]] = [], simple_statements: Bool = false,
                  max_export_bytes: Int? = nil,
                  prepare: (shareable (HTTP::Client::Request) -> HTTP::Client::Request)? = nil,
+                 propagators: Array[Symbol] = [:tracecontext],
                  warn: shareable (String) -> Void = ->(m: String) { STDERR.puts(m) })
+    propagators.each do |p|
+      raise ArgumentError.new("otel: unknown propagator #{p.inspect} (#{PROPAGATORS.join(", ")})") unless PROPAGATORS.include?(p)
+    end
+    @tracecontext = propagators.include?(:tracecontext)
+    @xray = propagators.include?(:xray)
     @ids = Ids.new
     @simple_statements = simple_statements
     @sampler = sampler
@@ -96,11 +116,21 @@ class Subscriber
     if (h = extract)
       # (The tracestate only beside a valid traceparent: W3C's processing
       # model deletes it otherwise.)
-      if (text = h["traceparent"]?) && (tp = TraceParent.parse?(text))
-        trace_id = tp.trace_id
-        parent_id = tp.parent_id
-        parent_sampled = tp.sampled?
+      tp = @tracecontext ? TraceParent.parse?(h["traceparent"]? || "") : nil
+      if (p = tp)
+        trace_id = p.trace_id
+        parent_id = p.parent_id
+        parent_sampled = p.sampled?
         state = TraceState.normalize?(h["tracestate"]?)
+      elsif @xray
+        x = XRay.parse?(h["x-amzn-trace-id"]?)
+        unless x.nil?
+          # (`parent_id` and `sampled` may be nil: a root span of the
+          # header's trace, sampled as a new trace is.)
+          trace_id = x.trace_id
+          parent_id = x.parent_id
+          parent_sampled = x.sampled
+        end
       end
     elsif (cur = Trace.current(self).as?(Span))
       trace_id = cur.trace_id
@@ -161,7 +191,7 @@ class Subscriber
 
   def inject(token: Shareable?) -> Hash[String, String]
     span = token.as?(Span)
-    return {} if span.nil?
+    return {} if span.nil? || !@tracecontext
     out = {"traceparent" => TraceParent.new(span.trace_id, span.span_id, span.sampled ? 1 : 0).to_s}
     (ts = span.tracestate) ? out.put("tracestate", ts) : out
   end
@@ -171,7 +201,8 @@ class Subscriber
   # keywords `service_name`, `endpoint`, `headers` and `sampler`, when
   # given, take the place of their variables; `simple_statements`,
   # `max_export_bytes` and `prepare` are [#initialize]'s, with no
-  # variable of their own; the timeout and the batch's sizes and delay
+  # variable of their own, and `propagators` takes the place of
+  # `OTEL_PROPAGATORS`; the timeout and the batch's sizes and delay
   # come from the environment or their defaults.
   #
   # - `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` (`k=v,k=v`,
@@ -185,6 +216,9 @@ class Subscriber
   # - `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, else `OTEL_EXPORTER_OTLP_PROTOCOL`:
   #   `http/json` only; another raises [ArgumentError] naming it;
   # - `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` ([Sampler.parse]);
+  # - `OTEL_PROPAGATORS` (`tracecontext,xray`; `none` for none; unset or
+  #   empty, `tracecontext`): a value it does not know (`baggage`, `b3`)
+  #   is warned about once and left out;
   # - `OTEL_BSP_MAX_QUEUE_SIZE`, `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`,
   #   `OTEL_BSP_SCHEDULE_DELAY` (milliseconds).
   #
@@ -194,6 +228,7 @@ class Subscriber
                     headers: Hash[String, String]? = nil, sampler: Sampler? = nil, simple_statements: Bool = false,
                     max_export_bytes: Int? = nil,
                     prepare: (shareable (HTTP::Client::Request) -> HTTP::Client::Request)? = nil,
+                    propagators: Array[Symbol]? = nil,
                     warn: shareable (String) -> Void = ->(m: String) { STDERR.puts(m) }) -> Subscriber?
     return nil if (env["OTEL_SDK_DISABLED"]? || "").strip.downcase == "true"
     protocol = env["OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"]? || env["OTEL_EXPORTER_OTLP_PROTOCOL"]?
@@ -218,7 +253,29 @@ class Subscriber
                    max_batch: Subscriber.int(env, "OTEL_BSP_MAX_EXPORT_BATCH_SIZE", warn) || 512,
                    delay: Subscriber.ms(env, "OTEL_BSP_SCHEDULE_DELAY", warn) || 5.seconds,
                    resource: resource, simple_statements: simple_statements, max_export_bytes: max_export_bytes,
-                   prepare: prepare, warn: warn)
+                   prepare: prepare, propagators: propagators || Subscriber.propagators(env["OTEL_PROPAGATORS"]?, warn),
+                   warn: warn)
+  end
+
+  # :nodoc:
+  # `OTEL_PROPAGATORS` as [from_env] reads it.
+  def self.propagators(text: String?, warn: shareable (String) -> Void) -> Array[Symbol]
+    t = (text || "").strip
+    return [:tracecontext] if t.empty?
+    out: Array[Symbol] = []
+    unknown: Array[String] = []
+    t.split(",").each do |raw|
+      n = raw.strip.downcase
+      next if n.empty? || n == "none"
+      known = PROPAGATORS.find { |p| p.to_s == n }
+      if known.nil?
+        unknown = unknown.push(n) unless unknown.include?(n)
+      elsif !out.include?(known)
+        out = out.push(known)
+      end
+    end
+    warn.call("otel: OTEL_PROPAGATORS: #{unknown.join(", ")} not supported (tracecontext, xray); left out") unless unknown.empty?
+    out
   end
 
   # :nodoc:
