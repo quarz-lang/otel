@@ -2,7 +2,7 @@
 
 OpenTelemetry for [Quarz](https://quarz.dev): a subscriber of the standard `Trace` module that exports traces over OTLP/HTTP as JSON (quarz-lang/quarz#1213).
 
-Libraries report what they do through `Trace`: the standard `HTTP::Server`, `HTTP::Client` and `HTTP::Router`, and the cogs that do. `OTel::Subscriber` records those operations as OpenTelemetry spans and sends them to a collector:
+Libraries report what they do through `Trace`: the standard `HTTP::Server`, `HTTP::Client` and `HTTP::Router`, and the cogs that do (pg's queries, connections and transactions; bezel's routes and actions; divider's enqueues and attempts, as messaging spans). `OTel::Subscriber` records those operations as OpenTelemetry spans and sends them to a collector:
 
 ```quarz
 otel = OTel::Subscriber.from_env || OTel::Subscriber.new(service_name: "shop")
