@@ -106,7 +106,8 @@ class ExporterTest < Test::Case
       assert_false(r.sent)
       assert_equal(503, r.status)
       assert_equal(3, r.attempts)
-      assert_equal("status 503", r.reason)
+      # (The stand-in answers `{}`: quoted after the status.)
+      assert_equal("status 503: {}", r.reason)
     end
   end
 
@@ -257,6 +258,64 @@ class ExporterTest < Test::Case
     end
   end
 
+  # A server that answers every export with `res`.
+  def answering(res: HTTP::Server::Response, &: (String) -> Void) -> Void
+    server = HTTP::Server.new(HTTP.handler do |req|
+      req.body.read
+      res
+    end, host: "127.0.0.1", port: 0)
+    Task.scope do |scope|
+      scope.spawn { server.serve }
+      begin
+        yield "http://127.0.0.1:#{server.local_address.port}/v1/traces"
+      ensure
+        server.shutdown
+      end
+    end
+    nil
+  end
+
+  # A refused export says why: the start of the answer's body after the
+  # status, on one line, in the result and so in the batch's warning.
+  def test_a_refused_export_quotes_the_answer
+    said = "{\n  \"message\": \"The OTLP API is supported with CloudWatch Logs as a Trace Segment Destination.\"\n}\n"
+    answering(HTTP::Server::Response.text(said, 400)) do |url|
+      r = exporter(url).export("{}")
+      assert_false(r.sent)
+      assert_equal(1, r.attempts)
+      assert_equal("status 400: { \"message\": \"The OTLP API is supported with CloudWatch Logs as a Trace Segment Destination.\" }", r.reason)
+      warnings = Atom[Array[String]].new([])
+      b = batch(url, warnings: warnings)
+      b.export_batch([span(1)])
+      assert_equal(["otel: an export failed (#{r.reason}); its spans were dropped"], warnings.value)
+    end
+    # An empty body: the status alone, as before.
+    answering(HTTP::Server::Response.text("", 400)) do |url|
+      assert_equal("status 400", exporter(url).export("{}").reason)
+    end
+  end
+
+  # A long or binary answer is quoted at most ANSWER_BYTES, as ASCII, with
+  # no control character, and ` …` when it went on; the last retry's
+  # answer is the one quoted.
+  def test_a_long_binary_answer_is_bounded
+    raw = Bytes::Builder.new
+    2000.times { |i| raw << Bytes.from([i % 256]) }
+    answering(HTTP::Server::Response.bytes(raw.to_bytes, "application/x-protobuf", 400)) do |url|
+      reason = exporter(url).export("{}").reason
+      assert_true(reason.start_with?("status 400: "), reason)
+      assert_true(reason.end_with?(" …"), reason)
+      quoted = reason["status 400: ".size...(reason.size - 2)]
+      assert_true(quoted.size <= OTel::Exporter::ANSWER_BYTES, quoted.size.to_s)
+      assert_false(quoted.chars.any? { |c| c.ord < 0x20 || c.ord >= 0x7f }, quoted)
+    end
+    answering(HTTP::Server::Response.text("busy\r\nretry later", 503)) do |url|
+      r = exporter(url, retries: 1).export("{}")
+      assert_equal(2, r.attempts)
+      assert_equal("status 503: busy retry later", r.reason)
+    end
+  end
+
   def test_a_malformed_endpoint_is_refused_when_made
     ["", "localhost:4318", "ftp://h/v1/traces", "http:///v1/traces", "http://h:99999/", "/v1/traces"].each do |e|
       err = assert_raise(ArgumentError) { OTel::Exporter.new(e) }
@@ -342,7 +401,8 @@ class ExporterTest < Test::Case
         3.times { |i| b.add(span(i)) }
         assert_equal(OTel::Batch::Counts.new(1, 0, 2, 0), b.shutdown(5.seconds))
       end
-      assert_equal(["otel: an export failed (status 400); its spans were dropped"], warnings.value)
+      # (The stand-in answers `{}`: quoted after the status.)
+      assert_equal(["otel: an export failed (status 400: {}); its spans were dropped"], warnings.value)
     end
   end
 

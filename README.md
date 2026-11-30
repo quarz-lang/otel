@@ -78,7 +78,7 @@ Spans go to the `aws/spans` log group; the `x-aws-log-group` and `x-aws-log-stre
 
 The header is trusted as `traceparent` is: a client can send either, and a load balancer keeps a client's `Root`, adding its own `Self`. AWS's advice: "Your application can remove `X-Amzn-Trace-Id` from incoming requests to avoid issues caused by users adding trace IDs or sampling decisions to their requests" ([X-Ray concepts](https://docs.aws.amazon.com/xray/latest/devguide/xray-concepts.html)).
 
-When it fails:
+When it fails, the warning says what the endpoint answered: `otel: an export failed (status 400: <the start of its body>)`, at most 512 bytes of it on one line.
 
 | Answer | Meaning |
 | --- | --- |
