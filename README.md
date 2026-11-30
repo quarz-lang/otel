@@ -89,12 +89,18 @@ When it fails, the warning says what the endpoint answered: `otel: an export fai
 | 400 "No segments could be converted to log events for account: …" | Every span of the request is outside the time window (14 days back, 2 hours ahead). |
 | 503 | Temporary; retried with backoff, as 429, 502 and 504 are. |
 
-What the endpoint takes is not always what it keeps. Seen on a real account:
+What the endpoint accepts may differ from its documented limits, and what it accepts is not always reported back. Seen on a real account, and in its `aws/spans` log group:
 
-- A request holding a stale span beside a valid one is answered 200, with an empty body.
-- So is a span over the documented 200 KB.
-- No partial-success report and no `Retry-After` came with any answer.
+- **Spans are stored as sent.** The W3C trace and span ids, the parent link, the kind and the attributes are kept as otel exports them.
+- **AWS adds attributes of its own** to stored spans:
+  - `aws.local.service` (the `service.name`);
+  - `aws.local.environment` (`generic:default` without `deployment.environment`);
+  - `PlatformType`;
+  - on a root, `aws.local.operation` and `aws.span.kind`.
+- **A span over the documented 200 KB** was answered 200 and stored. Don't rely on either the limit or that.
+- **A request holding a stale span beside a valid one** is answered 200 with an empty body, and the valid span is stored. Whether the stale one was kept was not seen; a stale span alone is refused (400, above).
+- **No partial-success report and no `Retry-After`** came with any answer.
 
-So `counts.exported` says what the endpoint accepted, not what it stored; only the console shows the rest. A stale span alone is refused (400, above).
+So `counts.exported` says what the endpoint accepted; the log group shows what it kept.
 
 A refused answer's text is AWS's own, quoted in the warning as it is. One of them names the account id (`… for account: N`), so a program's log may carry it. An account id is not a credential, and otel does not try to guess which part of a server's message to hide.
