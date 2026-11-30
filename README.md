@@ -84,4 +84,17 @@ When it fails, the warning says what the endpoint answered: `otel: an export fai
 | --- | --- |
 | 403 "Missing Authentication Token" | Nothing signed the request: `prepare:` is not wired, or no `Authorization` header. |
 | 403 "The security token included in the request is invalid" | The credentials are expired or wrong ([Troubleshooting](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-OTLPTroubleshooting.html)). |
+| 400 "The OTLP API is supported with CloudWatch Logs as a Trace Segment Destination…" | Transaction Search is not enabled in this Region. |
+| 403 "Authentication failed: invalid API key." | The API key is wrong. |
+| 400 "No segments could be converted to log events for account: …" | Every span of the request is outside the time window (14 days back, 2 hours ahead). |
 | 503 | Temporary; retried with backoff, as 429, 502 and 504 are. |
+
+What the endpoint takes is not always what it keeps. Seen on a real account:
+
+- A request holding a stale span beside a valid one is answered 200, with an empty body.
+- So is a span over the documented 200 KB.
+- No partial-success report and no `Retry-After` came with any answer.
+
+So `counts.exported` says what the endpoint accepted, not what it stored; only the console shows the rest. A stale span alone is refused (400, above).
+
+A refused answer's text is AWS's own, quoted in the warning as it is. One of them names the account id (`… for account: N`), so a program's log may carry it. An account id is not a credential, and otel does not try to guess which part of a server's message to hide.
