@@ -1,0 +1,187 @@
+# The OTLP/HTTP protobuf encoding of spans: the same
+# `ExportTraceServiceRequest` as [OTLP.encode]'s JSON, in protobuf's
+# binary form, written with the protobuf cog. The messages and their
+# field numbers are opentelemetry-proto's (v1.11.1: trace.proto,
+# common.proto, resource.proto, trace_service.proto), written by hand:
+# no `.proto` is compiled. Nested messages are written size-first, each
+# message type a size function and a writer.
+#
+# The fields left out are those [OTLP.encode] leaves out: a root span's
+# `parent_span_id`, an unset status, empty attributes and events, and
+# every field otel does not fill (`trace_state`, `flags`, links,
+# dropped counts, the scope's version, schema URLs).
+#
+# ```
+# span = OTel::OTLP::SpanData.new(Bytes.from_hex("5b8efff798038103d269b633813fc60c"), Bytes.from_hex("eee19b7ec3c1b174"),
+#                                 nil, "GET /users/{id}", OTel::OTLP::KIND_SERVER, 1544712660000000000, 1544712661000000000,
+#                                 [["http.request.method", "GET"]], [], false)
+# OTel::OTLPProtobuf.encode([["service.name", "shop"]], "otel", [span]).size   # => 136
+# ```
+module OTLPProtobuf
+  # The request's bytes: one resource, one scope named `scope`, `spans`.
+  def self.encode(resource: Array[[String, OTLP::Value]], scope: String, spans: Array[OTLP::SpanData]) -> Bytes
+    sizes = spans.map { |s| OTLPProtobuf.span_size(s) }
+    res = OTLPProtobuf.attributes_size(1, resource)
+    sc = Protobuf::Size.string(1, scope)
+    ss = Protobuf::Size.message(1, sc)
+    sizes.each { |n| ss += Protobuf::Size.message(2, n) }
+    rs = Protobuf::Size.message(1, res) + Protobuf::Size.message(2, ss)
+    w = Protobuf::Writer.new
+    # ExportTraceServiceRequest.resource_spans = 1
+    w.message(1, rs) do
+      # ResourceSpans.resource = 1: Resource.attributes = 1
+      w.message(1, res) { OTLPProtobuf.write_attributes(w, 1, resource) }
+      # ResourceSpans.scope_spans = 2
+      w.message(2, ss) do
+        # ScopeSpans.scope = 1: InstrumentationScope.name = 1
+        w.message(1, sc) { w.string(1, scope) }
+        i = 0
+        while i < spans.size
+          # ScopeSpans.spans = 2
+          w.message(2, sizes[i]) { OTLPProtobuf.write_span(w, spans[i]) }
+          i += 1
+        end
+      end
+    end
+    w.to_bytes
+  end
+
+  # :nodoc:
+  # A Span's fields: trace_id 1, span_id 2, parent_span_id 4, name 5,
+  # kind 6, start 7 and end 8 (fixed64), attributes 9, events 11,
+  # status 15.
+  def self.span_size(s: OTLP::SpanData) -> Int
+    n = Protobuf::Size.bytes(1, s.trace_id) + Protobuf::Size.bytes(2, s.span_id)
+    if (p = s.parent_id)
+      n += Protobuf::Size.bytes(4, p)
+    end
+    n += Protobuf::Size.string(5, s.name) + Protobuf::Size.varint(6, s.kind) + Protobuf::Size.fixed64(7) + Protobuf::Size.fixed64(8)
+    n += OTLPProtobuf.attributes_size(9, s.attributes)
+    s.events.each { |e| n += Protobuf::Size.message(11, OTLPProtobuf.event_size(e)) }
+    n += Protobuf::Size.message(15, OTLPProtobuf.status_size) if s.error
+    n
+  end
+
+  # :nodoc:
+  def self.write_span(w: Protobuf::Writer, s: OTLP::SpanData) -> Void
+    w.bytes(1, s.trace_id)
+    w.bytes(2, s.span_id)
+    if (p = s.parent_id)
+      w.bytes(4, p)
+    end
+    w.string(5, s.name)
+    w.varint(6, s.kind)
+    w.fixed64(7, s.start_ns)
+    w.fixed64(8, s.end_ns)
+    OTLPProtobuf.write_attributes(w, 9, s.attributes)
+    s.events.each { |e| w.message(11, OTLPProtobuf.event_size(e)) { OTLPProtobuf.write_event(w, e) } }
+    # Status.code = 3 (STATUS_CODE_ERROR)
+    w.message(15, OTLPProtobuf.status_size) { w.varint(3, OTLP::STATUS_ERROR) } if s.error
+    nil
+  end
+
+  # :nodoc:
+  def self.status_size -> Int = Protobuf::Size.varint(3, OTLP::STATUS_ERROR)
+
+  # :nodoc:
+  # Span.Event: time_unix_nano 1 (fixed64), name 2, attributes 3.
+  def self.event_size(e: OTLP::EventData) -> Int
+    Protobuf::Size.fixed64(1) + Protobuf::Size.string(2, e.name) + OTLPProtobuf.attributes_size(3, e.attributes)
+  end
+
+  # :nodoc:
+  def self.write_event(w: Protobuf::Writer, e: OTLP::EventData) -> Void
+    w.fixed64(1, e.time_ns)
+    w.string(2, e.name)
+    OTLPProtobuf.write_attributes(w, 3, e.attributes)
+  end
+
+  # :nodoc:
+  # Repeated KeyValue under `field`: key 1, value 2 (an AnyValue).
+  def self.attributes_size(field: Int, attrs: Array[[String, OTLP::Value]]) -> Int
+    n = 0
+    i = 0
+    while i < attrs.size
+      kv = attrs[i]
+      n += Protobuf::Size.message(field, OTLPProtobuf.key_value_size(kv[0], OTLPProtobuf.value_size(kv[1])))
+      i += 1
+    end
+    n
+  end
+
+  # :nodoc:
+  # (A `while` rather than `each`: a nested message's checked block in an
+  # `each` block pays for a frame per element, quarz#1285.)
+  def self.write_attributes(w: Protobuf::Writer, field: Int, attrs: Array[[String, OTLP::Value]]) -> Void
+    i = 0
+    while i < attrs.size
+      kv = attrs[i]
+      vs = OTLPProtobuf.value_size(kv[1])
+      w.message(field, OTLPProtobuf.key_value_size(kv[0], vs)) do
+        w.string(1, kv[0])
+        w.message(2, vs) { OTLPProtobuf.write_value(w, kv[1]) }
+      end
+      i += 1
+    end
+    nil
+  end
+
+  # :nodoc:
+  def self.key_value_size(key: String, value_size: Int) -> Int
+    Protobuf::Size.string(1, key) + Protobuf::Size.message(2, value_size)
+  end
+
+  # :nodoc:
+  # AnyValue: string 1, bool 2, int 3 (int64), double 4, array 5
+  # (ArrayValue.values = 1, AnyValues).
+  def self.value_size(v: OTLP::Value) -> Int
+    case v
+    in String => s then Protobuf::Size.string(1, s)
+    in Bool => _ then Protobuf::Size.bool(2)
+    in Int => i then Protobuf::Size.varint(3, i)
+    in Float => _ then Protobuf::Size.fixed64(4)
+    in Array => _ then Protobuf::Size.message(5, OTLPProtobuf.array_size(v.as(Array[OTLP::Scalar])))
+    end
+  end
+
+  # :nodoc:
+  def self.array_size(a: Array[OTLP::Scalar]) -> Int
+    n = 0
+    a.each { |x| n += Protobuf::Size.message(1, OTLPProtobuf.scalar_size(x)) }
+    n
+  end
+
+  # :nodoc:
+  def self.write_value(w: Protobuf::Writer, v: OTLP::Value) -> Void
+    case v
+    in Array => _
+      a = v.as(Array[OTLP::Scalar])
+      w.message(5, OTLPProtobuf.array_size(a)) do
+        a.each { |x| w.message(1, OTLPProtobuf.scalar_size(x)) { OTLPProtobuf.write_scalar(w, x) } }
+      end
+    else OTLPProtobuf.write_scalar(w, v.as(OTLP::Scalar))
+    end
+    nil
+  end
+
+  # :nodoc:
+  def self.scalar_size(v: OTLP::Scalar) -> Int
+    case v
+    in String => s then Protobuf::Size.string(1, s)
+    in Bool => _ then Protobuf::Size.bool(2)
+    in Int => i then Protobuf::Size.varint(3, i)
+    in Float => _ then Protobuf::Size.fixed64(4)
+    end
+  end
+
+  # :nodoc:
+  def self.write_scalar(w: Protobuf::Writer, v: OTLP::Scalar) -> Void
+    case v
+    in String => s then w.string(1, s)
+    in Bool => b then w.bool(2, b)
+    in Int => i then w.varint(3, i)
+    in Float => f then w.double(4, f)
+    end
+    nil
+  end
+end

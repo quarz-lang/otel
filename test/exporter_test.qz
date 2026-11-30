@@ -261,7 +261,8 @@ class ExporterTest < Test::Case
   # A server that answers every export with `res`.
   def answering(res: HTTP::Server::Response, &: (String) -> Void) -> Void
     server = HTTP::Server.new(HTTP.handler do |req|
-      req.body.read
+      # (Bytes: a protobuf request is no text.)
+      req.body.read_bytes
       res
     end, host: "127.0.0.1", port: 0)
     Task.scope do |scope|
@@ -273,6 +274,97 @@ class ExporterTest < Test::Case
       end
     end
     nil
+  end
+
+  # A batch whose exporter speaks `protocol`, its warnings collected.
+  def protocol_batch(url: String, protocol: Symbol, warnings: Atom[Array[String]]) -> OTel::Batch
+    OTel::Batch.new(OTel::Exporter.new(url, retries: 0, backoff: 1.ms, protocol: protocol), [["service.name", "shop"]],
+                    warn: ->(m: String) { warnings.update { |a| a.push(m) }; nil })
+  end
+
+  def three -> Array[OTel::OTLP::SpanData] = [span(1), span(2), span(3)]
+
+  # otel#20: a partial success's rejected spans are counted apart from
+  # those exported (exported = sent - rejected), and warned about once
+  # with the server's message on one line; JSON's count as a string or a
+  # number.
+  def test_a_partial_success_in_json
+    ["\"2\"", "2"].each do |count|
+      said = "{\"partialSuccess\": {\"rejectedSpans\": #{count}, \"errorMessage\": \"spans too\\nold\"}}"
+      answering(HTTP::Server::Response.text(said, 200)) do |url|
+        warnings = Atom[Array[String]].new([])
+        b = protocol_batch(url, :json, warnings)
+        b.export_batch(three)
+        b.export_batch(three)
+        assert_equal(OTel::Batch::Counts.new(2, 0, 0, 0, 0, 4), b.counts)
+        assert_equal(["otel: the collector rejected spans (2 of 3): spans too old"], warnings.value)
+      end
+    end
+  end
+
+  # The same in protobuf: ExportTraceServiceResponse { partial_success (1)
+  # { rejected_spans (1): 2, error_message (2): "old" } }.
+  def test_a_partial_success_in_protobuf
+    said = Bytes.from_hex("0a0708021203" + "old".to_bytes.hex)
+    answering(HTTP::Server::Response.bytes(said, "application/x-protobuf")) do |url|
+      warnings = Atom[Array[String]].new([])
+      b = protocol_batch(url, :protobuf, warnings)
+      b.export_batch(three)
+      assert_equal(OTel::Batch::Counts.new(1, 0, 0, 0, 0, 2), b.counts)
+      assert_equal(["otel: the collector rejected spans (2 of 3): old"], warnings.value)
+    end
+  end
+
+  # A warning alone (no span rejected, a message): warned about once, all
+  # exported.
+  def test_a_partial_success_that_only_warns
+    answering(HTTP::Server::Response.text("{\"partialSuccess\": {\"errorMessage\": \"slow down\"}}", 200)) do |url|
+      warnings = Atom[Array[String]].new([])
+      b = protocol_batch(url, :json, warnings)
+      b.export_batch(three)
+      b.export_batch(three)
+      assert_equal(OTel::Batch::Counts.new(6, 0, 0, 0, 0, 0), b.counts)
+      assert_equal(["otel: the collector accepted the spans with a warning: slow down"], warnings.value)
+    end
+    # (partial_success (1) { error_message (2): "slow" })
+    answering(HTTP::Server::Response.bytes(Bytes.from_hex("0a0612" + "04" + "slow".to_bytes.hex), "application/x-protobuf")) do |url|
+      warnings = Atom[Array[String]].new([])
+      b = protocol_batch(url, :protobuf, warnings)
+      b.export_batch(three)
+      assert_equal(3, b.counts.exported)
+      assert_equal(["otel: the collector accepted the spans with a warning: slow"], warnings.value)
+    end
+  end
+
+  # Nothing to count: an empty success, a malformed one (the export
+  # succeeded), one over the bound read; a count past the batch is the
+  # whole batch, a negative one none.
+  def test_partial_successes_that_count_nothing_or_all
+    ["", "{}", "not json", "{\"partialSuccess\": 3}", "{\"partialSuccess\": {\"rejectedSpans\": -1}}",
+     "{\"partialSuccess\": {\"rejectedSpans\": 2}, \"pad\": \"#{"x" * 70_000}\"}"].each do |said|
+      answering(HTTP::Server::Response.text(said, 200)) do |url|
+        warnings = Atom[Array[String]].new([])
+        b = protocol_batch(url, :json, warnings)
+        b.export_batch(three)
+        assert_equal(OTel::Batch::Counts.new(3, 0, 0, 0, 0, 0), b.counts, said[0, 40])
+        assert_equal(Array[String].new, warnings.value, said[0, 40])
+      end
+    end
+    ["0a02ff", "0a"].each do |hex|
+      answering(HTTP::Server::Response.bytes(Bytes.from_hex(hex), "application/x-protobuf")) do |url|
+        warnings = Atom[Array[String]].new([])
+        b = protocol_batch(url, :protobuf, warnings)
+        b.export_batch(three)
+        assert_equal(OTel::Batch::Counts.new(3, 0, 0, 0, 0, 0), b.counts, hex)
+      end
+    end
+    answering(HTTP::Server::Response.text("{\"partialSuccess\": {\"rejectedSpans\": \"99999999999999999999\"}}", 200)) do |url|
+      warnings = Atom[Array[String]].new([])
+      b = protocol_batch(url, :json, warnings)
+      b.export_batch(three)
+      assert_equal(OTel::Batch::Counts.new(0, 0, 0, 0, 0, 3), b.counts)
+      assert_equal(["otel: the collector rejected spans (3 of 3)"], warnings.value)
+    end
   end
 
   # A refused export says why: the start of the answer's body after the

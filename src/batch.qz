@@ -37,9 +37,11 @@ class Batch
   # What the batch has done so far: spans sent, spans dropped because the
   # queue was full, spans dropped with a failed export, spans added after
   # [Batch#shutdown], spans dropped because one alone made a request over
-  # `max_export_bytes`.
+  # `max_export_bytes`, and spans sent that the server answered it
+  # rejected (a partial success). A sent batch counts `exported` the
+  # spans the server took, its size less those `rejected`.
   data Counts = (exported: Int, dropped_queue_full: Int, dropped_export_failed: Int, dropped_after_shutdown: Int,
-                 dropped_too_large: Int = 0)
+                 dropped_too_large: Int = 0, rejected: Int = 0)
 
   @exporter: Exporter
   @resource: Array[[String, OTLP::Value]]
@@ -154,9 +156,9 @@ class Batch
       failed(batch.size, "the shutdown's grace ran out")
       return
     end
-    body = OTLP.encode(@resource, @scope, batch)
+    body = @exporter.encode(@resource, @scope, batch)
     bound = @max_export_bytes
-    if !bound.nil? && body.bytesize > bound
+    if !bound.nil? && Batch.size_of(body) > bound
       if batch.size == 1
         @counts.update { |c| c.with(dropped_too_large: c.dropped_too_large + 1) }
         warn_once("too large", "otel: a span alone is over max_export_bytes; such spans are dropped")
@@ -172,9 +174,26 @@ class Batch
     # credentials requests neither.)
     result = Trace.quiet { @exporter.export(body, deadline) }
     if result.sent
-      @counts.update { |c| c.with(exported: c.exported + batch.size) }
+      # (A server's count past the batch's size is taken as all of it.)
+      rejected = result.rejected > batch.size ? batch.size : result.rejected
+      @counts.update { |c| c.with(exported: c.exported + batch.size - rejected, rejected: c.rejected + rejected) }
+      if rejected > 0
+        said = result.partial.empty? ? "" : ": #{result.partial}"
+        warn_once("rejected", "otel: the collector rejected spans (#{rejected} of #{batch.size})#{said}")
+      elsif !result.partial.empty?
+        warn_once("partial warning", "otel: the collector accepted the spans with a warning: #{result.partial}")
+      end
     else
       failed(batch.size, result.reason)
+    end
+  end
+
+  # :nodoc:
+  # An encoded body's bytes, whichever the protocol.
+  def self.size_of(body: String | Bytes) -> Int
+    case body
+    in String => s then s.bytesize
+    in Bytes => b then b.size
     end
   end
 

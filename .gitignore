@@ -2,3 +2,5 @@
 /doc/
 # This machine's [patch], should pg depend on a cog (docs/10 §2).
 /Cog.local.toml
+# The Collector the oracle workflow fetches.
+/.otelcol/

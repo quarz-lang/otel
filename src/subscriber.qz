@@ -69,7 +69,8 @@ class Subscriber
   # (`db.query.text`), whose text may hold the values the program put in
   # it: off by default. `propagators` are those of [PROPAGATORS] the
   # subscriber reads and writes (`[:tracecontext]` by default; `[]` for
-  # none).
+  # none). `protocol` is the exporter's ([Exporter::PROTOCOLS]: `:json`,
+  # the default, or `:protobuf`).
   #
   # `exclude_paths` are the paths of server requests recorded by no
   # span: a load balancer's health check (`["/healthz"]`). A request's
@@ -93,7 +94,8 @@ class Subscriber
   # no `traceparent` nor `tracestate` (W3C Trace Context's "Information
   # Exposure": keep them out of requests to external systems).
   #
-  # Raises [ArgumentError] for a propagator it does not know, for an
+  # Raises [ArgumentError] for a propagator or a protocol it does not
+  # know, for an
   # excluded path that does not start with `/` or that holds a `*`
   # anywhere but in a final `/*` (reserved), and for a host entry that
   # is empty, holds `/` or `:`, or a `*` anywhere but a leading `*.`.
@@ -105,7 +107,7 @@ class Subscriber
                  max_export_bytes: Int? = nil,
                  prepare: (shareable (HTTP::Client::Request) -> HTTP::Client::Request)? = nil,
                  propagators: Array[Symbol] = [:tracecontext], exclude_paths: Array[String] = [],
-                 propagate_to: Array[String]? = nil,
+                 propagate_to: Array[String]? = nil, protocol: Symbol = :json,
                  warn: shareable (String) -> Void = ->(m: String) { STDERR.puts(m) })
     exact: Array[String] = []
     prefixes: Array[String] = []
@@ -150,7 +152,7 @@ class Subscriber
     @sampler = sampler
     res: Array[[String, OTLP::Value]] = [["service.name", service_name]]
     resource.each { |kv| res = res.push(kv) unless kv[0] == "service.name" }
-    @batch = Batch.new(Exporter.new(endpoint, headers, timeout: timeout, prepare: prepare), res, "otel",
+    @batch = Batch.new(Exporter.new(endpoint, headers, timeout: timeout, prepare: prepare, protocol: protocol), res, "otel",
                        max_queue: max_queue, max_batch: max_batch, delay: delay,
                        max_export_bytes: max_export_bytes, warn: warn)
     @events_dropped = Atom[Int].new(0)
@@ -303,7 +305,8 @@ class Subscriber
   # - `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, else `OTEL_EXPORTER_OTLP_TIMEOUT`
   #   (milliseconds);
   # - `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, else `OTEL_EXPORTER_OTLP_PROTOCOL`:
-  #   `http/json` only; another raises [ArgumentError] naming it;
+  #   `http/json` (the default) or `http/protobuf`; another (`grpc`)
+  #   raises [ArgumentError] naming it;
   # - `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` ([Sampler.parse]);
   # - `OTEL_QUARZ_EXCLUDED_PATHS`: Quarz's own variable, not the
   #   specification's: a comma-separated list of [#initialize]'s
@@ -328,13 +331,10 @@ class Subscriber
                     max_export_bytes: Int? = nil,
                     prepare: (shareable (HTTP::Client::Request) -> HTTP::Client::Request)? = nil,
                     propagators: Array[Symbol]? = nil, exclude_paths: Array[String]? = nil,
-                    propagate_to: Array[String]? = nil,
+                    propagate_to: Array[String]? = nil, protocol: Symbol? = nil,
                     warn: shareable (String) -> Void = ->(m: String) { STDERR.puts(m) }) -> Subscriber?
     return nil if (env["OTEL_SDK_DISABLED"]? || "").strip.downcase == "true"
-    protocol = env["OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"]? || env["OTEL_EXPORTER_OTLP_PROTOCOL"]?
-    if (p = protocol) && p.strip != "http/json"
-      raise ArgumentError.new("otel: OTLP protocol #{p.strip.inspect} is not supported (http/json only)")
-    end
+    proto = protocol || Subscriber.protocol(env["OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"]? || env["OTEL_EXPORTER_OTLP_PROTOCOL"]?)
     point = endpoint || env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"]? ||
             ((base = env["OTEL_EXPORTER_OTLP_ENDPOINT"]?) ? "#{base.chomp("/")}/v1/traces" : nil)
     heads = headers || Subscriber.pairs(env["OTEL_EXPORTER_OTLP_TRACES_HEADERS"]? || env["OTEL_EXPORTER_OTLP_HEADERS"]? || "")
@@ -356,6 +356,7 @@ class Subscriber
                    prepare: prepare, propagators: propagators || Subscriber.propagators(env["OTEL_PROPAGATORS"]?, warn),
                    exclude_paths: exclude_paths || Subscriber.excluded_paths(env["OTEL_QUARZ_EXCLUDED_PATHS"]?, warn),
                    propagate_to: propagate_to || Subscriber.propagate_hosts(env["OTEL_QUARZ_PROPAGATE_TO"]?, warn),
+                   protocol: proto,
                    warn: warn)
   end
 
@@ -430,6 +431,15 @@ class Subscriber
       end
     end
     out
+  end
+
+  # :nodoc:
+  # `OTEL_EXPORTER_OTLP_PROTOCOL` as [from_env] reads it.
+  def self.protocol(text: String?) -> Symbol
+    t = (text || "").strip
+    return :json if t.empty? || t == "http/json"
+    return :protobuf if t == "http/protobuf"
+    raise ArgumentError.new("otel: OTLP protocol #{t.inspect} is not supported (http/json or http/protobuf)")
   end
 
   # :nodoc:
