@@ -35,7 +35,7 @@ class SubscriberTest < Test::Case
   # sends what is left) and gives the spans exported, as JSON objects.
   def exporting(sampler: OTel::Sampler = OTel::Sampler::ParentBased.new(OTel::Sampler::AlwaysOn),
                 simple_statements: Bool = false, propagators: Array[Symbol] = [:tracecontext],
-                &: (OTel::Subscriber) -> Void) -> Array[JSON::Value]
+                exclude_paths: Array[String] = [], &: (OTel::Subscriber) -> Void) -> Array[JSON::Value]
     bodies = @bodies
     bodies.set([])
     server = HTTP::Server.new(HTTP.handler do |req|
@@ -47,7 +47,7 @@ class SubscriberTest < Test::Case
       scope.spawn { server.serve }
       sub = OTel::Subscriber.new(service_name: "shop", endpoint: "http://127.0.0.1:#{server.local_address.port}/v1/traces",
                                  sampler: sampler, delay: 50.ms, simple_statements: simple_statements,
-                                 propagators: propagators)
+                                 propagators: propagators, exclude_paths: exclude_paths)
       scope.spawn { sub.run }
       Trace.subscribe(sub)
       begin
@@ -180,6 +180,96 @@ class SubscriberTest < Test::Case
     end
     assert_nil(named(spans, "tp.op")["parentSpanId"]?)
     assert_true(injected.empty?)
+  end
+
+  def server(path: String) -> HTTP::Server::RequestEvent
+    HTTP::Server::RequestEvent.of(HTTP::Server::Request.get(path), nil, nil)
+  end
+
+  # The work a request's handler does: a query, a bezel event, an
+  # attribute, a client call that injects.
+  def handle(sub: OTel::Subscriber, route: String = "/healthz") -> String
+    Trace.span("child.query", empty, kind: :client) { |_| nil }
+    Trace.event("bezel.action", HTTP::RouteEvent.new("x"))
+    Trace.event("http.server.route", HTTP::RouteEvent.new(route))
+    got = ""
+    Trace.span("child.call", empty, kind: :client) { |span| got = span.inject["traceparent"]? || "" }
+    got
+  end
+
+  def names(spans: Array[JSON::Value]) -> Array[String] = spans.map { |x| x["name"].as_s }.sort
+
+  # An excluded path: nothing under it is recorded (its handler's query,
+  # events, a client call, a spawned task), whatever the sampler; a
+  # path not excluded is unchanged; the counts do not see the excluded.
+  def test_an_excluded_path_records_nothing
+    samplers = [OTel::Sampler::ParentBased.new(OTel::Sampler::AlwaysOn), OTel::Sampler::AlwaysOn,
+                OTel::Sampler::TraceIdRatio.new(1.0)]
+    samplers.each do |sampler|
+      spans = exporting(sampler: sampler, exclude_paths: ["/healthz", "/internal/*"]) do |sub|
+        Trace.span("http.server.request", server("/healthz"), kind: :server, extract: Hash[String, String].new) do |_|
+          handle(sub)
+          nothing = Trace::Empty.new
+          Task.scope { |s| s.spawn { Trace.span("spawned.op", nothing) { |_| nil } } }
+        end
+        Trace.span("http.server.request", server("/internal/stats"), kind: :server, extract: Hash[String, String].new) { |_| handle(sub) }
+        Trace.span("http.server.request", server("/items"), kind: :server, extract: Hash[String, String].new) { |_| handle(sub, "/items") }
+      end
+      assert_equal(["GET /items", "child.call", "child.query"], names(spans), sampler.description)
+    end
+  end
+
+  # A sampled traceparent does not override the exclusion: nothing is
+  # recorded, and a call inside carries the incoming trace, unsampled.
+  def test_an_excluded_path_with_a_sampled_traceparent
+    remote = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+    injected = ""
+    kept: OTel::Subscriber? = nil
+    spans = exporting(exclude_paths: ["/healthz"]) do |sub|
+      kept = sub
+      Trace.span("http.server.request", server("/healthz"), kind: :server, extract: {"traceparent" => remote}) do |_|
+        injected = handle(sub)
+      end
+    end
+    assert_true(spans.empty?, names(spans).inspect)
+    # (Not dropped: the counts do not see an excluded request.)
+    assert_equal(OTel::Batch::Counts.new(0, 0, 0, 0, 0), kept.as(OTel::Subscriber).counts)
+    assert_true(injected.start_with?("00-0af7651916cd43dd8448eb211c80319c-"), injected)
+    assert_true(injected.end_with?("-00"), injected)
+  end
+
+  # Exact paths match as sent, without the query; a prefix entry matches
+  # below it only; nothing is normalized.
+  def test_what_an_excluded_path_matches
+    spans = exporting(exclude_paths: ["/healthz", "/internal/*"]) do |_|
+      ["/healthz?probe=1", "/healthz/", "/HEALTHZ", "/internal", "/internalx", "/internal/", "/internal/a/b"].each do |p|
+        Trace.span("http.server.request", server(p), kind: :server, extract: Hash[String, String].new) { |_| nil }
+      end
+    end
+    assert_equal(["/HEALTHZ", "/healthz/", "/internal", "/internalx"], spans.map { |x| attr(x, "url.path") }.sort)
+  end
+
+  # Entries: a path, or a path ending in /*; anything else is refused by
+  # the keyword, and warned about and left out from the variable, which
+  # the keyword replaces.
+  def test_excluded_path_entries
+    ["healthz", "/health*", "/a/*/b", "*", "/x/**"].each do |bad|
+      assert_raise(ArgumentError) { OTel::Subscriber.new(exclude_paths: [bad]) }
+    end
+    warnings = Atom[Array[String]].new([])
+    warn: shareable (String) -> Void = ->(m: String) { warnings.update { |a| a.push(m) }; nil }
+    assert_equal(["/healthz", "/internal/*"], OTel::Subscriber.excluded_paths(" /healthz , ,/internal/*,", warn))
+    assert_true(OTel::Subscriber.excluded_paths(nil, warn).empty?)
+    assert_equal(0, warnings.value.size)
+    assert_equal(["/ok"], OTel::Subscriber.excluded_paths("healthz,/ok,/x*", warn))
+    assert_equal(2, warnings.value.size)
+    assert_true(warnings.value.all? { |m| m.include?("OTEL_QUARZ_EXCLUDED_PATHS") })
+    env = {"OTEL_QUARZ_EXCLUDED_PATHS" => "/healthz"}
+    from_var = OTel::Subscriber.from_env(env, warn: warn).as(OTel::Subscriber)
+    assert_true(from_var.excluded?("/healthz"))
+    keyword = OTel::Subscriber.from_env(env, exclude_paths: ["/ready"], warn: warn).as(OTel::Subscriber)
+    assert_false(keyword.excluded?("/healthz"))
+    assert_true(keyword.excluded?("/ready"))
   end
 
   # tracestate: from extract beside a valid traceparent, carried to the
