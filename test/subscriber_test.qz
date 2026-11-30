@@ -233,4 +233,37 @@ class SubscriberTest < Test::Case
     assert_raise(ArgumentError) { OTel::Subscriber.from_env({"OTEL_EXPORTER_OTLP_PROTOCOL" => "grpc"}) }
     assert_equal({"deployment.environment" => "prod", "team" => "a b"}, OTel::Subscriber.pairs("deployment.environment=prod, team=a%20b"))
   end
+
+  # `from_env`'s `prepare` and `max_export_bytes` reach the exporter and
+  # the batch: each request is prepared in the batch task, and a span
+  # over the bound is counted apart.
+  def test_from_env_prepare_and_byte_bound
+    signed = Atom[Array[String]].new([])
+    server = HTTP::Server.new(HTTP.handler do |req|
+      req.body.read
+      signed.update { |a| a.push(req.headers["x-signed"] || "-") }
+      HTTP::Server::Response.text("{}")
+    end, host: "127.0.0.1", port: 0)
+    Task.scope do |scope|
+      scope.spawn { server.serve }
+      env = {"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" => "http://127.0.0.1:#{server.local_address.port}/v1/traces",
+             "OTEL_BSP_SCHEDULE_DELAY" => "50"}
+      sub = OTel::Subscriber.from_env(env, service_name: "shop", max_export_bytes: 2000,
+                                      prepare: ->(r: HTTP::Client::Request) { r.header("x-signed", "yes") },
+                                      warn: ->(m: String) { nil }).as(OTel::Subscriber)
+      scope.spawn { sub.run }
+      Trace.subscribe(sub)
+      begin
+        Trace.span("small.op", empty) { |_| nil }
+        Trace.span("x" * 3000, empty) { |_| nil }
+      ensure
+        Trace.unsubscribe(sub)
+        counts = sub.shutdown(5.seconds)
+        server.shutdown
+        assert_equal(1, counts.exported)
+        assert_equal(1, counts.dropped_too_large)
+      end
+    end
+    assert_equal(["yes"], signed.value)
+  end
 end

@@ -46,23 +46,28 @@ class Subscriber
   # A subscriber for `service_name`, exporting to `endpoint` (the full
   # URL: `…/v1/traces`) with `headers`; `resource` adds attributes to the
   # resource beside `service.name`. `timeout` bounds an export;
-  # `max_queue`, `max_batch` and `delay` are the batch's (see [Batch]).
-  # `simple_statements: true` exports a PostgreSQL statement's text for
-  # the simple protocol too (`db.query.text`), whose text may hold the
-  # values the program put in it: off by default.
+  # `max_queue`, `max_batch`, `delay` and `max_export_bytes` are the
+  # batch's (see [Batch]), `prepare` the exporter's (see [Exporter]: a
+  # signature per attempt). `simple_statements: true` exports a
+  # PostgreSQL statement's text for the simple protocol too
+  # (`db.query.text`), whose text may hold the values the program put in
+  # it: off by default.
   def initialize(*, service_name: String = "unknown_service:quarz",
                  endpoint: String = "http://localhost:4318/v1/traces", headers: Hash[String, String] = {},
                  sampler: Sampler = Sampler::ParentBased.new(Sampler::AlwaysOn), timeout: Duration = 10.seconds,
                  max_queue: Int = 2048, max_batch: Int = 512, delay: Duration = 5.seconds,
                  resource: Array[[String, OTLP::Value]] = [], simple_statements: Bool = false,
+                 max_export_bytes: Int? = nil,
+                 prepare: (shareable (HTTP::Client::Request) -> HTTP::Client::Request)? = nil,
                  warn: shareable (String) -> Void = ->(m: String) { STDERR.puts(m) })
     @ids = Ids.new
     @simple_statements = simple_statements
     @sampler = sampler
     res: Array[[String, OTLP::Value]] = [["service.name", service_name]]
     resource.each { |kv| res = res.push(kv) unless kv[0] == "service.name" }
-    @batch = Batch.new(Exporter.new(endpoint, headers, timeout: timeout), res, "otel",
-                       max_queue: max_queue, max_batch: max_batch, delay: delay, warn: warn)
+    @batch = Batch.new(Exporter.new(endpoint, headers, timeout: timeout, prepare: prepare), res, "otel",
+                       max_queue: max_queue, max_batch: max_batch, delay: delay,
+                       max_export_bytes: max_export_bytes, warn: warn)
     @events_dropped = Atom[Int].new(0)
   end
 
@@ -164,9 +169,10 @@ class Subscriber
   # A subscriber made from the `OTEL_*` variables of `env` (the
   # specification's names); nil when `OTEL_SDK_DISABLED` is `true`. The
   # keywords `service_name`, `endpoint`, `headers` and `sampler`, when
-  # given, take the place of their variables; `simple_statements` is
-  # [#initialize]'s, with no variable of its own; the timeout and the batch's
-  # sizes and delay come from the environment or their defaults.
+  # given, take the place of their variables; `simple_statements`,
+  # `max_export_bytes` and `prepare` are [#initialize]'s, with no
+  # variable of their own; the timeout and the batch's sizes and delay
+  # come from the environment or their defaults.
   #
   # - `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` (`k=v,k=v`,
   #   percent-decoded);
@@ -186,6 +192,8 @@ class Subscriber
   # ignored.
   def self.from_env(env: Hash[String, String] = ENV, *, service_name: String? = nil, endpoint: String? = nil,
                     headers: Hash[String, String]? = nil, sampler: Sampler? = nil, simple_statements: Bool = false,
+                    max_export_bytes: Int? = nil,
+                    prepare: (shareable (HTTP::Client::Request) -> HTTP::Client::Request)? = nil,
                     warn: shareable (String) -> Void = ->(m: String) { STDERR.puts(m) }) -> Subscriber?
     return nil if (env["OTEL_SDK_DISABLED"]? || "").strip.downcase == "true"
     protocol = env["OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"]? || env["OTEL_EXPORTER_OTLP_PROTOCOL"]?
@@ -209,7 +217,8 @@ class Subscriber
                    max_queue: Subscriber.int(env, "OTEL_BSP_MAX_QUEUE_SIZE", warn) || 2048,
                    max_batch: Subscriber.int(env, "OTEL_BSP_MAX_EXPORT_BATCH_SIZE", warn) || 512,
                    delay: Subscriber.ms(env, "OTEL_BSP_SCHEDULE_DELAY", warn) || 5.seconds,
-                   resource: resource, simple_statements: simple_statements, warn: warn)
+                   resource: resource, simple_statements: simple_statements, max_export_bytes: max_export_bytes,
+                   prepare: prepare, warn: warn)
   end
 
   # :nodoc:

@@ -4,8 +4,9 @@ require "test"
 # The exporter and the batch processor against a stand-in collector: an
 # HTTP::Server on a free port that records each request to /v1/traces
 # and answers with the statuses a test lines up.
-# A request the stand-in saw: its path, content type, `x-key` header, body.
-data Seen = (path: String, type: String, key: String, body: String)
+# A request the stand-in saw: its path, content type, `x-key` header, body,
+# and the `x-signed` header a test's `prepare` adds.
+data Seen = (path: String, type: String, key: String, body: String, signed: String)
 
 class ExporterTest < Test::Case
   @seen: Atom[Array[Seen]] = Atom[Array[Seen]].new([])
@@ -22,7 +23,8 @@ class ExporterTest < Test::Case
     hold = @hold
     HTTP.handler do |req|
       body = req.body.read
-      seen.update { |a| a.push(Seen.new(req.path, req.headers["content-type"] || "-", req.headers["x-key"] || "-", body)) }
+      seen.update { |a| a.push(Seen.new(req.path, req.headers["content-type"] || "-", req.headers["x-key"] || "-", body,
+                                   req.headers["x-signed"] || "-")) }
       gate.receive if hold.value
       reply: [Int, String] = [200, ""]
       replies.update do |a|
@@ -58,8 +60,15 @@ class ExporterTest < Test::Case
                              "s#{n}", OTel::OTLP::KIND_INTERNAL, 1, 2, [], [], false)
   end
 
-  def exporter(url: String, retries: Int = 3, timeout: Duration = 10.seconds) -> OTel::Exporter
-    OTel::Exporter.new(url, {"x-key" => "secret-value"}, timeout: timeout, retries: retries, backoff: 1.ms)
+  def exporter(url: String, retries: Int = 3, timeout: Duration = 10.seconds,
+               prepare: (shareable (HTTP::Client::Request) -> HTTP::Client::Request)? = nil) -> OTel::Exporter
+    OTel::Exporter.new(url, {"x-key" => "secret-value"}, timeout: timeout, retries: retries, backoff: 1.ms, prepare: prepare)
+  end
+
+  # A `prepare` that signs each attempt with the next number, as a
+  # signature with the time in it changes between attempts.
+  def numbering(calls: Atom[Int]) -> shareable (HTTP::Client::Request) -> HTTP::Client::Request
+    ->(r: HTTP::Client::Request) { r.header("x-signed", calls.update { |n| n + 1 }.to_s) }
   end
 
   def names(body: String) -> Array[String]
@@ -198,6 +207,56 @@ class ExporterTest < Test::Case
     end
   end
 
+  # Each attempt is prepared anew over the same body: a retry carries a
+  # fresh signature, and the request's own headers are kept.
+  def test_prepare_runs_on_each_attempt
+    collecting do |url|
+      @replies.set([[503, ""], [503, ""]])
+      calls = Atom[Int].new(0)
+      body = OTel::OTLP.encode([["service.name", "shop"]], "otel", [span(1)])
+      r = exporter(url, prepare: numbering(calls)).export(body)
+      assert_true(r.sent)
+      assert_equal(3, r.attempts)
+      seen = @seen.value
+      assert_equal(["1", "2", "3"], seen.map { |s| s.signed })
+      assert_equal([body, body, body], seen.map { |s| s.body })
+      assert_equal(["secret-value"], seen.map { |s| s.key }.uniq)
+      assert_equal(["application/json"], seen.map { |s| s.type }.uniq)
+    end
+  end
+
+  # A `prepare` that counts its calls and raises, as a credentials
+  # provider that cannot answer.
+  def failing(calls: Atom[Int]) -> shareable (HTTP::Client::Request) -> HTTP::Client::Request
+    ->(r: HTTP::Client::Request) { ExporterTest.no_credentials(calls, r) }
+  end
+
+  def self.no_credentials(calls: Atom[Int], r: HTTP::Client::Request) -> HTTP::Client::Request
+    calls.update { |n| n + 1 }
+    raise ArgumentError.new("no credentials in /secret/path")
+  end
+
+  # A `prepare` that raises (credentials that cannot be had) fails the
+  # export at once, not retried, its class as the reason and never its
+  # message; nothing is sent. Through a batch, the spans are counted and
+  # warned about once, as any failed export.
+  def test_a_raising_prepare_fails_without_a_retry
+    collecting do |url|
+      calls = Atom[Int].new(0)
+      raising = failing(calls)
+      r = exporter(url, prepare: raising).export("{}")
+      assert_equal(OTel::Exporter::Result.new(false, 0, 1, "ArgumentError"), r)
+      assert_equal(1, calls.value)
+      warnings = Atom[Array[String]].new([])
+      b = batch(url, warnings: warnings, prepare: raising)
+      b.export_batch([span(1), span(2)])
+      b.export_batch([span(3)])
+      assert_equal(OTel::Batch::Counts.new(0, 0, 3, 0, 0), b.counts)
+      assert_equal(["otel: an export failed (ArgumentError); its spans were dropped"], warnings.value)
+      assert_equal(0, @seen.value.size)
+    end
+  end
+
   def test_a_malformed_endpoint_is_refused_when_made
     ["", "localhost:4318", "ftp://h/v1/traces", "http:///v1/traces", "http://h:99999/", "/v1/traces"].each do |e|
       err = assert_raise(ArgumentError) { OTel::Exporter.new(e) }
@@ -210,12 +269,19 @@ class ExporterTest < Test::Case
     assert_false(e.inspect.include?("secret-value"))
     assert_true(e.inspect.include?("x-key"))
     assert_false("#{e}".include?("secret-value"))
+    # What `prepare` adds is made per attempt and never kept: `inspect`
+    # says only that there is one.
+    p = exporter("http://127.0.0.1:1/v1/traces", prepare: ->(r: HTTP::Client::Request) { r.header("authorization", "AWS4 key") })
+    assert_equal("#<OTel::Exporter http://127.0.0.1:1/v1/traces headers: [x-key] prepared>", p.inspect)
+    assert_equal("#<OTel::Exporter http://127.0.0.1:1/v1/traces headers: [x-key]>", e.inspect)
   end
 
   def batch(url: String, max_queue: Int = 2048, max_batch: Int = 512, delay: Duration = 5.seconds,
-            warnings: Atom[Array[String]] = Atom[Array[String]].new([])) -> OTel::Batch
-    OTel::Batch.new(exporter(url, retries: 0), [["service.name", "shop"]], max_queue: max_queue, max_batch: max_batch,
-                    delay: delay, warn: ->(m: String) { warnings.update { |a| a.push(m) }; nil })
+            warnings: Atom[Array[String]] = Atom[Array[String]].new([]), max_export_bytes: Int? = nil,
+            prepare: (shareable (HTTP::Client::Request) -> HTTP::Client::Request)? = nil) -> OTel::Batch
+    OTel::Batch.new(exporter(url, retries: 0, prepare: prepare), [["service.name", "shop"]], max_queue: max_queue,
+                    max_batch: max_batch, delay: delay, max_export_bytes: max_export_bytes,
+                    warn: ->(m: String) { warnings.update { |a| a.push(m) }; nil })
   end
 
   # A full batch is sent at once; the rest after the delay; shutdown
@@ -228,7 +294,7 @@ class ExporterTest < Test::Case
         5.times { |i| assert_true(b.add(span(i))) }
         Task.sleep(1.second)
         counts = b.shutdown(5.seconds)
-        assert_equal(OTel::Batch::Counts.new(5, 0, 0, 0), counts)
+        assert_equal(OTel::Batch::Counts.new(5, 0, 0, 0, 0), counts)
       end
       assert_equal([["s0", "s1", "s2"], ["s3", "s4"]], @seen.value.map { |r| names(r.body) })
     end
@@ -277,6 +343,39 @@ class ExporterTest < Test::Case
         assert_equal(OTel::Batch::Counts.new(1, 0, 2, 0), b.shutdown(5.seconds))
       end
       assert_equal(["otel: an export failed (status 400); its spans were dropped"], warnings.value)
+    end
+  end
+
+  # With `max_export_bytes`, a batch whose request is over it is split in
+  # halves (again while a half is still over); every span is sent once,
+  # in order.
+  def test_the_byte_bound_splits_a_batch
+    collecting do |url|
+      two = OTel::OTLP.encode([["service.name", "shop"]], "otel", [span(1), span(2)]).bytesize
+      b = batch(url, max_export_bytes: two)
+      b.export_batch((1..4).map { |i| span(i) })
+      b.export_batch((5..7).map { |i| span(i) })
+      assert_equal([["s1", "s2"], ["s3", "s4"], ["s5"], ["s6", "s7"]], @seen.value.map { |r| names(r.body) })
+      assert_true(@seen.value.all? { |r| r.body.bytesize <= two })
+      assert_equal(OTel::Batch::Counts.new(7, 0, 0, 0, 0), b.counts)
+    end
+  end
+
+  # A span whose request alone is over the bound is dropped and counted
+  # apart, warned about once; the others of its batch are sent.
+  def test_a_span_over_the_byte_bound_is_dropped
+    collecting do |url|
+      one = OTel::OTLP.encode([["service.name", "shop"]], "otel", [span(1)]).bytesize
+      big = OTel::OTLP::SpanData.new(Bytes.from_hex("0af7651916cd43dd8448eb211c80319c"), Bytes.from_hex("b7ad6b7169203399"), nil,
+                                     "big", OTel::OTLP::KIND_INTERNAL, 1, 2, [["note", "x" * one]], [], false)
+      warnings = Atom[Array[String]].new([])
+      b = batch(url, max_export_bytes: one, warnings: warnings)
+      b.export_batch([span(1), big])
+      b.export_batch([big])
+      assert_equal([["s1"]], @seen.value.map { |r| names(r.body) })
+      assert_equal(OTel::Batch::Counts.new(1, 0, 0, 0, 2), b.counts)
+      assert_equal(["otel: a span alone is over max_export_bytes; such spans are dropped"], warnings.value)
+      assert_raise(ArgumentError) { batch(url, max_export_bytes: 0) }
     end
   end
 

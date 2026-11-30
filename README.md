@@ -20,3 +20,60 @@ end
 - **What is exported:** the semantic conventions' attributes (v1.45.0), from one table (`src/mapping.qz`). An error is exported as its class (`error.type`), never its message. A PostgreSQL statement's text is exported for the extended protocol only, since the simple protocol's text may hold values; `OTel::Subscriber.new(simple_statements: true)` exports it for both.
 - **Nothing waits:** finished spans go on a bounded queue (2048 by default). A full queue drops spans and counts them (`counts`). The exporter's own requests are not traced.
 - **No flush at exit:** call `shutdown(grace)`, or run the subscriber as a service of the application.
+
+## Exporting to AWS (CloudWatch and X-Ray)
+
+AWS takes OTLP/HTTP traces at `https://xray.REGION.amazonaws.com/v1/traces` ([OTLP Endpoints](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-OTLPEndpoint.html)), with either of two kinds of authentication.
+
+**With SigV4 and short-term credentials** (what AWS recommends): sign each attempt in `prepare:` with the [aws](https://github.com/quarz-lang/aws) cog. otel does not depend on aws; the application wires them together:
+
+```quarz
+region = ENV["AWS_REGION"]
+signer = AWS::SigV4::Signer.new("xray", region, AWS::Credentials.default)
+otel = OTel::Subscriber.from_env(endpoint: "https://xray.#{region}.amazonaws.com/v1/traces",
+                                 max_export_bytes: 5_000_000,
+                                 prepare: ->(r: HTTP::Client::Request) { signer.sign(r) })
+```
+
+`prepare` is called on each attempt, a retry included, over the same body, in the batch task (never in the application's tasks), so a signature is fresh each time and the credentials are fetched (and refreshed) there. A `prepare` that raises (no credentials) fails that export without a retry: its spans are counted (`counts.dropped_export_failed`) and warned about once, with the exception's class only.
+
+**With an X-Ray API key** (a bearer token): no code, only the headers:
+
+```sh
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://xray.REGION.amazonaws.com/v1/traces
+OTEL_EXPORTER_OTLP_TRACES_HEADERS=Authorization=Bearer%20SECRET
+```
+
+`SECRET` is the key's `ServiceCredentialSecret`. AWS says to "Prefer SigV4 with short-term credentials" and to use API keys "only where short-term credentials aren't practical", and lists the Regions where bearer tokens work ([Setting up bearer token authentication for traces](https://docs.aws.amazon.com/xray/latest/devguide/xray-opentelemetry-bearer-token.html)).
+
+In the account:
+
+- **Transaction Search** must be enabled first ([Transaction Search](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-Transaction-Search.html)). Otherwise the export fails with "The OTLP API is supported with CloudWatch Logs as a Trace Segment Destination", and spans sent before it is on are not searchable.
+- **IAM:** the endpoint "is authorized as `xray:PutTraceSegments`". An API key's user also needs `xray:CallWithBearerToken` (the managed policy `AWSXRayAPIKeyAccess` has both).
+
+What the endpoint takes:
+
+- JSON (the only encoding otel sends), uncompressed: gzip is not supported here yet.
+- Per request, at most 5 MB uncompressed and 10,000 spans.
+  - `max_export_bytes: 5_000_000` splits a larger batch and drops (and counts, `counts.dropped_too_large`) a span that alone is larger.
+  - `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` (512 by default) must stay at 10,000 or below; otel does not clamp it.
+- 200 KB per span, 16 KB per resource with its scope.
+- Span times at most 2 hours ahead and 14 days back.
+
+The resource attributes AWS reads ([Application Signals on EC2](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-Application-Signals-Enable-EC2Main.html)) are given in `OTEL_RESOURCE_ATTRIBUTES`:
+
+- `service.name`;
+- `deployment.environment`;
+- `aws.log.group.names`, the application's log groups, for log correlation.
+
+For example, `OTEL_RESOURCE_ATTRIBUTES=service.name=shop,deployment.environment=prod,aws.log.group.names=/shop/app`.
+
+Spans go to the `aws/spans` log group; the `x-aws-log-group` and `x-aws-log-stream` headers send them to others (put them in `headers:` or the variable). That needs `logs:PutLogEvents` and `logs:CreateLogStream` there.
+
+When it fails:
+
+| Answer | Meaning |
+| --- | --- |
+| 403 "Missing Authentication Token" | Nothing signed the request: `prepare:` is not wired, or no `Authorization` header. |
+| 403 "The security token included in the request is invalid" | The credentials are expired or wrong ([Troubleshooting](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-OTLPTroubleshooting.html)). |
+| 503 | Temporary; retried with backoff, as 429, 502 and 504 are. |
