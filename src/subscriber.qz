@@ -50,6 +50,9 @@ class Subscriber
   @xray: Bool
   @exclude_exact: Array[String]
   @exclude_prefixes: Array[String]
+  # (nil: every host.)
+  @propagate_exact: Array[String]?
+  @propagate_suffixes: Array[String]
 
   # The propagators known: W3C's `traceparent` and `tracestate`
   # (extracted and injected), and X-Ray's `X-Amzn-Trace-Id` (extracted
@@ -81,9 +84,19 @@ class Subscriber
   # `traceparent` with the trace unsampled. It is not "dropped": the
   # counts do not see it.
   #
-  # Raises [ArgumentError] for a propagator it does not know, and for an
+  # `propagate_to` are the hosts an `http.client.request` is given trace
+  # headers for (nil, the default: every host; `[]`: none): an exact
+  # host, or `*.example.internal` for every host below it
+  # (`a.example.internal`, not `example.internal` nor
+  # `xexample.internal`), compared case-insensitively, without a port.
+  # A call to another host is recorded as any; only its request carries
+  # no `traceparent` nor `tracestate` (W3C Trace Context's "Information
+  # Exposure": keep them out of requests to external systems).
+  #
+  # Raises [ArgumentError] for a propagator it does not know, for an
   # excluded path that does not start with `/` or that holds a `*`
-  # anywhere but in a final `/*` (reserved).
+  # anywhere but in a final `/*` (reserved), and for a host entry that
+  # is empty, holds `/` or `:`, or a `*` anywhere but a leading `*.`.
   def initialize(*, service_name: String = "unknown_service:quarz",
                  endpoint: String = "http://localhost:4318/v1/traces", headers: Hash[String, String] = {},
                  sampler: Sampler = Sampler::ParentBased.new(Sampler::AlwaysOn), timeout: Duration = 10.seconds,
@@ -92,6 +105,7 @@ class Subscriber
                  max_export_bytes: Int? = nil,
                  prepare: (shareable (HTTP::Client::Request) -> HTTP::Client::Request)? = nil,
                  propagators: Array[Symbol] = [:tracecontext], exclude_paths: Array[String] = [],
+                 propagate_to: Array[String]? = nil,
                  warn: shareable (String) -> Void = ->(m: String) { STDERR.puts(m) })
     exact: Array[String] = []
     prefixes: Array[String] = []
@@ -106,6 +120,26 @@ class Subscriber
     end
     @exclude_exact = exact
     @exclude_prefixes = prefixes
+    hosts = propagate_to
+    if hosts.nil?
+      @propagate_exact = nil
+      @propagate_suffixes = []
+    else
+      exact_hosts: Array[String] = []
+      suffixes: Array[String] = []
+      hosts.each do |h|
+        bad = Subscriber.host_error(h)
+        raise ArgumentError.new(bad) unless bad.nil?
+        e = h.downcase
+        if e.start_with?("*.")
+          suffixes = suffixes.push(e[1...e.size])
+        else
+          exact_hosts = exact_hosts.push(e)
+        end
+      end
+      @propagate_exact = exact_hosts
+      @propagate_suffixes = suffixes
+    end
     propagators.each do |p|
       raise ArgumentError.new("otel: unknown propagator #{p.inspect} (#{PROPAGATORS.join(", ")})") unless PROPAGATORS.include?(p)
     end
@@ -181,8 +215,15 @@ class Subscriber
     tid = trace_id || @ids.trace_id
     sampled = suppressed ? false : @sampler.sample?(tid, parent_sampled)
     span_name = sampled ? Mapping.span_name(name, payload.attributes, nil) : name
+    # (The client's host read typed; another payload under the client's
+    # name gives no host, and no headers, once `propagate_to` is set.)
+    injectable = true
+    if name == "http.client.request" && !@propagate_exact.nil?
+      call = payload.as?(HTTP::Client::RequestEvent)
+      injectable = !call.nil? && propagates_to?(call.host)
+    end
     Span.new(tid, @ids.span_id, parent_id, sampled, state, name, Mapping.kind(kind), Span.time_ns(Time.now),
-             Time.monotonic, span_name, suppressed)
+             Time.monotonic, span_name, suppressed, injectable)
   end
 
   def finish(token: Shareable?, payload: Trace::Payload, error: Exception?) -> Void
@@ -237,7 +278,7 @@ class Subscriber
 
   def inject(token: Shareable?) -> Hash[String, String]
     span = token.as?(Span)
-    return {} if span.nil? || !@tracecontext
+    return {} if span.nil? || !@tracecontext || !span.injectable
     out = {"traceparent" => TraceParent.new(span.trace_id, span.span_id, span.sampled ? 1 : 0).to_s}
     (ts = span.tracestate) ? out.put("tracestate", ts) : out
   end
@@ -247,8 +288,9 @@ class Subscriber
   # keywords `service_name`, `endpoint`, `headers` and `sampler`, when
   # given, take the place of their variables; `simple_statements`,
   # `max_export_bytes` and `prepare` are [#initialize]'s, with no
-  # variable of their own; `propagators` and `exclude_paths` take the
-  # place of `OTEL_PROPAGATORS` and `OTEL_QUARZ_EXCLUDED_PATHS`; the
+  # variable of their own; `propagators`, `exclude_paths` and
+  # `propagate_to` take the place of `OTEL_PROPAGATORS`,
+  # `OTEL_QUARZ_EXCLUDED_PATHS` and `OTEL_QUARZ_PROPAGATE_TO`; the
   # timeout and the batch's sizes and delay come from the environment
   # or their defaults.
   #
@@ -268,6 +310,10 @@ class Subscriber
   #   `exclude_paths` (exact paths and `/*` prefixes, matched against a
   #   server request's path only); an entry that is not one is warned
   #   about and left out;
+  # - `OTEL_QUARZ_PROPAGATE_TO`: Quarz's own variable too: a
+  #   comma-separated list of [#initialize]'s `propagate_to` hosts; unset
+  #   or empty, every host (so "no host" needs the keyword, `[]`); an
+  #   entry that is not a host is warned about and left out;
   # - `OTEL_PROPAGATORS` (`tracecontext,xray`; `none` for none; unset or
   #   empty, `tracecontext`): a value it does not know (`baggage`, `b3`)
   #   is warned about once and left out;
@@ -281,6 +327,7 @@ class Subscriber
                     max_export_bytes: Int? = nil,
                     prepare: (shareable (HTTP::Client::Request) -> HTTP::Client::Request)? = nil,
                     propagators: Array[Symbol]? = nil, exclude_paths: Array[String]? = nil,
+                    propagate_to: Array[String]? = nil,
                     warn: shareable (String) -> Void = ->(m: String) { STDERR.puts(m) }) -> Subscriber?
     return nil if (env["OTEL_SDK_DISABLED"]? || "").strip.downcase == "true"
     protocol = env["OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"]? || env["OTEL_EXPORTER_OTLP_PROTOCOL"]?
@@ -307,7 +354,49 @@ class Subscriber
                    resource: resource, simple_statements: simple_statements, max_export_bytes: max_export_bytes,
                    prepare: prepare, propagators: propagators || Subscriber.propagators(env["OTEL_PROPAGATORS"]?, warn),
                    exclude_paths: exclude_paths || Subscriber.excluded_paths(env["OTEL_QUARZ_EXCLUDED_PATHS"]?, warn),
+                   propagate_to: propagate_to || Subscriber.propagate_hosts(env["OTEL_QUARZ_PROPAGATE_TO"]?, warn),
                    warn: warn)
+  end
+
+  # Whether a client request to `host` is given trace headers
+  # (`propagate_to`).
+  def propagates_to?(host: String) -> Bool
+    exact = @propagate_exact
+    return true if exact.nil?
+    h = host.downcase
+    exact.include?(h) || @propagate_suffixes.any? { |s| h.end_with?(s) }
+  end
+
+  # :nodoc:
+  # Why `entry` is no `propagate_to` host, or nil when it is one.
+  def self.host_error(entry: String) -> String?
+    return "otel: an empty host to propagate to" if entry.empty?
+    return "otel: a host to propagate to has no / nor : (no port): #{entry.inspect}" if entry.include?("/") || entry.include?(":")
+    rest = entry.start_with?("*.") ? entry[2...entry.size] : entry
+    return "otel: * is only a leading *. in a host to propagate to: #{entry.inspect}" if rest.include?("*")
+    return "otel: a *. host to propagate to needs a suffix: #{entry.inspect}" if rest.empty?
+    nil
+  end
+
+  # :nodoc:
+  # `OTEL_QUARZ_PROPAGATE_TO` as [from_env] reads it: nil when unset or
+  # empty (every host); else its entries, comma-separated, each trimmed,
+  # empty ones skipped, a bad one warned about and left out.
+  def self.propagate_hosts(text: String?, warn: shareable (String) -> Void) -> Array[String]?
+    t = (text || "").strip
+    return nil if t.empty?
+    out: Array[String] = []
+    t.split(",").each do |raw|
+      e = raw.strip
+      next if e.empty?
+      bad = Subscriber.host_error(e)
+      if bad.nil?
+        out = out.push(e)
+      else
+        warn.call("#{bad} (OTEL_QUARZ_PROPAGATE_TO); left out")
+      end
+    end
+    out
   end
 
   # Whether a server request's path is one of `exclude_paths`.

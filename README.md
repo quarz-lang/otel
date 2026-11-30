@@ -24,7 +24,14 @@ end
   - Nothing under such a request is recorded, whatever the sampler and whatever `traceparent` came with it: not its queries, not its calls, not the tasks it spawns. A call it makes carries `traceparent` with the trace unsampled.
   - An excluded request still costs what an unsampled one does: the server's payload, a span id, the subscriber's start and finish. It is not counted as dropped.
   - It is hidden from this subscriber only: another subscriber attached to `Trace` still sees it.
+  - The mark is in-process: a job enqueued under an excluded request reaches its worker as an unsampled parent, which a sampler there that is not `ParentBased` samples again.
   - `OTEL_QUARZ_EXCLUDED_PATHS` is Quarz's own variable, not the specification's: a comma-separated list of the same entries, matched against a server request's path only. An entry that is not a path is warned about and left out, and the keyword replaces the variable.
+- **Trace context only to your own services:** `OTel::Subscriber.from_env(propagate_to: ["*.example.internal"])`, or `OTEL_QUARZ_PROPAGATE_TO=*.example.internal`.
+  - An HTTP client call is given `traceparent` and `tracestate` only for those hosts. An entry is an exact host or `*.suffix`: `*.example.internal` covers `a.example.internal`, not `example.internal` itself. Hosts are compared case-insensitively, with no port.
+  - A call to another host is recorded as any; its request just carries no trace headers. Each redirect hop is decided by its own host.
+  - `[]` sends them to no host; nil (the default) to every host, as before.
+  - This follows W3C Trace Context's "Security Considerations" ("Information Exposure": keep `tracestate` out of requests to external systems) and its privacy section's trust boundaries. Incoming trace context is the listener's to refuse: `HTTP::Server.new(…, trust_trace_context: false)` (being added to std), with which the requests start traces of their own.
+  - `OTEL_QUARZ_PROPAGATE_TO` is Quarz's own variable, comma-separated. Unset or empty means every host, so "no host" needs the keyword. A bad entry is warned about and left out, and the keyword replaces the variable.
 - **No flush at exit:** call `shutdown(grace)`, or run the subscriber as a service of the application.
 
 ## Exporting to AWS (CloudWatch and X-Ray)

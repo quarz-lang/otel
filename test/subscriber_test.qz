@@ -35,7 +35,8 @@ class SubscriberTest < Test::Case
   # sends what is left) and gives the spans exported, as JSON objects.
   def exporting(sampler: OTel::Sampler = OTel::Sampler::ParentBased.new(OTel::Sampler::AlwaysOn),
                 simple_statements: Bool = false, propagators: Array[Symbol] = [:tracecontext],
-                exclude_paths: Array[String] = [], &: (OTel::Subscriber) -> Void) -> Array[JSON::Value]
+                exclude_paths: Array[String] = [], propagate_to: Array[String]? = nil,
+                &: (OTel::Subscriber) -> Void) -> Array[JSON::Value]
     bodies = @bodies
     bodies.set([])
     server = HTTP::Server.new(HTTP.handler do |req|
@@ -47,7 +48,7 @@ class SubscriberTest < Test::Case
       scope.spawn { server.serve }
       sub = OTel::Subscriber.new(service_name: "shop", endpoint: "http://127.0.0.1:#{server.local_address.port}/v1/traces",
                                  sampler: sampler, delay: 50.ms, simple_statements: simple_statements,
-                                 propagators: propagators, exclude_paths: exclude_paths)
+                                 propagators: propagators, exclude_paths: exclude_paths, propagate_to: propagate_to)
       scope.spawn { sub.run }
       Trace.subscribe(sub)
       begin
@@ -270,6 +271,109 @@ class SubscriberTest < Test::Case
     keyword = OTel::Subscriber.from_env(env, exclude_paths: ["/ready"], warn: warn).as(OTel::Subscriber)
     assert_false(keyword.excluded?("/healthz"))
     assert_true(keyword.excluded?("/ready"))
+  end
+
+  def call(host: String) -> HTTP::Client::RequestEvent = HTTP::Client::RequestEvent.new("GET", "https", host, 443, "/", nil, 0)
+
+  # The headers a client call to `host` would carry, inside the current
+  # operation.
+  def injected(host: String) -> Hash[String, String]
+    got: Hash[String, String] = {}
+    Trace.span("http.client.request", call(host), kind: :client) { |span| got = span.inject }
+    got
+  end
+
+  # propagate_to: the hosts given trace headers, exact or below a
+  # `*.` suffix, case-insensitively; every call recorded either way;
+  # nil is every host, [] none.
+  def test_propagate_to_hosts
+    remote = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+    seen: Hash[String, Bool] = {}
+    spans = exporting(propagate_to: ["api.internal", "*.example.internal"]) do |_|
+      Trace.span("parent.op", empty, kind: :server, extract: {"traceparent" => remote, "tracestate" => "us=1"}) do |_|
+        ["API.Internal", "a.example.internal", "b.a.example.internal", "example.internal", "xexample.internal",
+         "api.internal.evil", "other.com"].each do |h|
+          got = injected(h)
+          seen = seen.put(h, got.key?("traceparent"))
+          assert_false(got.key?("tracestate") && !got.key?("traceparent"), h)
+        end
+      end
+    end
+    assert_equal({"API.Internal" => true, "a.example.internal" => true, "b.a.example.internal" => true,
+                  "example.internal" => false, "xexample.internal" => false, "api.internal.evil" => false,
+                  "other.com" => false}, seen)
+    # Every call recorded, allowed or not.
+    assert_equal(7, spans.count { |x| x["kind"].as_i == 3 })
+    everyone = ""
+    nobody: Hash[String, String] = {"x" => "y"}
+    exporting do |_|
+      Trace.span("p.op", empty) { |_| everyone = injected("other.com")["traceparent"]? || "" }
+    end
+    exporting(propagate_to: []) do |_|
+      Trace.span("p.op", empty) { |_| nobody = injected("api.internal") }
+    end
+    assert_false(everyone.empty?)
+    assert_true(nobody.empty?)
+  end
+
+  # Under an excluded request, an allowed host gets the unsampled trace
+  # (`-00`), another nothing; another operation's `extract` (a job's
+  # stored context) is untouched by propagate_to.
+  def test_propagate_to_with_exclusion_and_jobs
+    allowed = ""
+    other: Hash[String, String] = {"x" => "y"}
+    remote = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+    spans = exporting(exclude_paths: ["/healthz"], propagate_to: ["api.internal"]) do |_|
+      Trace.span("http.server.request", server("/healthz"), kind: :server, extract: Hash[String, String].new) do |_|
+        allowed = injected("api.internal")["traceparent"]? || ""
+        other = injected("other.com")
+      end
+      Trace.span("divider.perform", empty, kind: :consumer, extract: {"traceparent" => remote}) { |_| nil }
+    end
+    assert_true(allowed.end_with?("-00"), allowed)
+    assert_true(other.empty?)
+    job = spans.find { |x| x["kind"].as_i == 5 }.as(JSON::Value)
+    assert_equal("0af7651916cd43dd8448eb211c80319c", job["traceId"].as_s)
+    assert_equal("b7ad6b7169203331", job["parentSpanId"].as_s)
+  end
+
+  # Another payload under the client's name gives no host: no headers
+  # once propagate_to is set.
+  def test_propagate_to_with_another_payload
+    got: Hash[String, String] = {"x" => "y"}
+    exporting(propagate_to: ["api.internal"]) do |_|
+      Trace.span("p.op", empty) do |_|
+        Trace.span("http.client.request", empty, kind: :client) { |span| got = span.inject }
+      end
+    end
+    assert_true(got.empty?)
+  end
+
+  # Host entries: an exact host or a leading `*.`; anything else is
+  # refused by the keyword, warned about and left out from the variable,
+  # which is nil (every host) unset or empty, and which the keyword
+  # replaces.
+  def test_propagate_to_entries
+    ["", "api.internal/x", "api.internal:443", "*", "*.", "a.*.b", "**.x", "x*"].each do |bad|
+      assert_raise(ArgumentError) { OTel::Subscriber.new(propagate_to: [bad]) }
+    end
+    warnings = Atom[Array[String]].new([])
+    warn: shareable (String) -> Void = ->(m: String) { warnings.update { |a| a.push(m) }; nil }
+    assert_nil(OTel::Subscriber.propagate_hosts(nil, warn))
+    assert_nil(OTel::Subscriber.propagate_hosts("  ", warn))
+    assert_equal(["api.internal", "*.example.internal"], OTel::Subscriber.propagate_hosts(" api.internal , ,*.example.internal,", warn))
+    assert_equal(0, warnings.value.size)
+    assert_equal(["ok.internal"], OTel::Subscriber.propagate_hosts("a:1,ok.internal,x*", warn))
+    assert_equal(2, warnings.value.size)
+    assert_true(warnings.value.all? { |m| m.include?("OTEL_QUARZ_PROPAGATE_TO") })
+    env = {"OTEL_QUARZ_PROPAGATE_TO" => "api.internal"}
+    from_var = OTel::Subscriber.from_env(env, warn: warn).as(OTel::Subscriber)
+    assert_true(from_var.propagates_to?("api.internal"))
+    assert_false(from_var.propagates_to?("other.com"))
+    keyword = OTel::Subscriber.from_env(env, propagate_to: ["other.com"], warn: warn).as(OTel::Subscriber)
+    assert_false(keyword.propagates_to?("api.internal"))
+    unset = OTel::Subscriber.from_env({}, warn: warn).as(OTel::Subscriber)
+    assert_true(unset.propagates_to?("anything.example"))
   end
 
   # tracestate: from extract beside a valid traceparent, carried to the
