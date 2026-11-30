@@ -41,7 +41,10 @@ class Exporter
 
   # How an export ended: `sent` (a 2xx), or dropped with the last status
   # (0 when no response came) and a short reason, after `attempts` tries.
-  data Result = (sent: Bool, status: Int, attempts: Int, reason: String)
+  # A 2xx's partial success: `rejected` spans the server did not take
+  # (0 when it said none, or said nothing) and its message (`""` when
+  # none), as one line.
+  data Result = (sent: Bool, status: Int, attempts: Int, reason: String, rejected: Int = 0, partial: String = "")
 
   # The statuses retried (the specification's "retryable" list for
   # OTLP/HTTP).
@@ -131,7 +134,7 @@ class Exporter
 
   override def to_s -> String = inspect
 
-  # POSTs `body` (an OTLP JSON request), within the timeout, given as a
+  # POSTs `body` (an OTLP request in the protocol), within the timeout, given as a
   # deadline on [Time.monotonic] (`deadline`, when a shutdown's grace is
   # shorter, else now plus the timeout).
   def export(body: String | Bytes, deadline: Duration? = nil) -> Result
@@ -153,10 +156,11 @@ class Exporter
         res = Task.timeout(left) { @client.request(prepare(req)) }
         status = res.status
         if status >= 200 && status < 300
-          # (The body is read and dropped: a collector's partial-success
-          # message is not acted on, and the connection is kept.)
-          res.body.drain(65_536)
-          return Result.new(true, status, attempt, "")
+          # (The answer's partial success, when it has one; the rest of
+          # a body over the bound is dropped, so that the connection is
+          # kept.)
+          rejected, partial = partial_success(res.body)
+          return Result.new(true, status, attempt, "", rejected, partial)
         end
         said = Exporter.answer(res.body)
         reason = said.empty? ? "status #{status}" : "status #{status}: #{said}"
@@ -185,6 +189,98 @@ class Exporter
       Task.sleep(pause)
       wait = wait * 2
     end
+  end
+
+  # The most bytes of a 2xx answer read for its partial success: a
+  # longer one is dropped unread, as a malformed one is.
+  ANSWER_LIMIT = 65_536
+
+  # :nodoc:
+  # The partial success a 2xx answer reports (OTLP/HTTP's
+  # `ExportTraceServiceResponse.partial_success`): the spans rejected and
+  # the server's message, as one line ([ANSWER_BYTES] at most). `[0, ""]`
+  # for none, and for an answer that does not parse or is over
+  # [ANSWER_LIMIT]: the export succeeded.
+  def partial_success(body: HTTP::Body) -> [Int, String]
+    got = Bytes::Builder.new
+    while got.size <= ANSWER_LIMIT
+      part = body.read_chunk(ANSWER_LIMIT + 1 - got.size)
+      break if part.empty?
+      got << part
+    end
+    body.drain(65_536)
+    return [0, ""] if got.size > ANSWER_LIMIT
+    bytes = got.to_bytes
+    found = @protocol == :protobuf ? Exporter.partial_protobuf(bytes) : Exporter.partial_json(bytes)
+    return [0, ""] if found.nil?
+    n, message = found
+    text = Exporter.one_line(message.to_bytes)
+    text = "#{text[0...ANSWER_BYTES]} …" if text.size > ANSWER_BYTES
+    [n < 0 ? 0 : n, text]
+  end
+
+  # :nodoc:
+  # `partial_success` (field 1) of an `ExportTraceServiceResponse` in
+  # protobuf: `rejected_spans` (1, an int64) and `error_message` (2).
+  # Nil when there is none or the bytes do not parse.
+  def self.partial_protobuf(bytes: Bytes) -> [Int, String]?
+    r = Protobuf::Reader.new(bytes)
+    found: [Int, String]? = nil
+    while (f = r.next?)
+      if f.number == 1 && f.wire == Protobuf::Wire::LEN
+        p = r.message
+        n = 0
+        message = ""
+        while (g = p.next?)
+          if g.number == 1 && g.wire == Protobuf::Wire::VARINT
+            n = p.varint
+          elsif g.number == 2 && g.wire == Protobuf::Wire::LEN
+            message = p.string
+          else
+            p.skip
+          end
+        end
+        found = [n, message]
+      else
+        r.skip
+      end
+    end
+    found
+  rescue Protobuf::DecodeError
+    nil
+  end
+
+  # :nodoc:
+  # `partialSuccess` of an `ExportTraceServiceResponse` in JSON:
+  # `rejectedSpans` (a number, or a string of digits, as proto3's JSON
+  # writes an int64) and `errorMessage`. Nil when there is none or the
+  # text does not parse.
+  def self.partial_json(bytes: Bytes) -> [Int, String]?
+    text = bytes.decode?
+    return nil if text.nil? || text.strip.empty?
+    doc = JSON.parse(text, max_nesting: 8)
+    p = case doc
+        in JSON::Value::Object(members:) then members["partialSuccess"]?
+        else nil
+        end
+    return nil if p.nil?
+    fields = case p
+             in JSON::Value::Object(members:) then members
+             else return nil
+             end
+    n = case fields["rejectedSpans"]?
+        in JSON::Value::Number(value:) then value.is_a?(Int) ? value.as(Int) : 0
+        # (More than 18 digits is more than any batch: taken as 10**18.)
+        in JSON::Value::String(value:) then value.match?(/\A[0-9]{1,18}\z/) ? value.to_i : (value.match?(/\A[0-9]+\z/) ? 1_000_000_000_000_000_000 : 0)
+        else 0
+        end
+    message = case fields["errorMessage"]?
+              in JSON::Value::String(value:) then value
+              else ""
+              end
+    [n, message]
+  rescue JSON::ParseError
+    nil
   end
 
   # :nodoc:
@@ -240,48 +336,22 @@ class Exporter
   # in any order. Nil for anything that does not parse as one, or has no
   # message: a truncated answer included.
   def self.status_message(bytes: Bytes) -> String?
-    b = bytes.to_a
-    i = 0
+    r = Protobuf::Reader.new(bytes)
     message: String? = nil
-    while i < b.size
-      key, i = Exporter.varint(b, i)
-      return nil if key < 0
-      field = key >> 3
-      wire = key & 7
-      if field == 1 && wire == 0
-        _, i = Exporter.varint(b, i)
-        return nil if i < 0
-      elsif (field == 2 || field == 3) && wire == 2
-        n, i = Exporter.varint(b, i)
-        return nil if n < 0 || i + n > b.size
-        if field == 2
-          text = Bytes.from(b[i...(i + n)]).decode?
-          return nil if text.nil?
-          message = text
-        end
-        i += n
+    while (f = r.next?)
+      if f.number == 1 && f.wire == Protobuf::Wire::VARINT
+        r.varint
+      elsif f.number == 2 && f.wire == Protobuf::Wire::LEN
+        message = r.string
+      elsif f.number == 3 && f.wire == Protobuf::Wire::LEN
+        r.skip
       else
         return nil
       end
     end
     message
-  end
-
-  # :nodoc:
-  # A protobuf varint of `b` at `i` and the index after it; [-1, -1] when
-  # it runs past the end or past ten bytes.
-  def self.varint(b: Array[Int], i: Int) -> [Int, Int]
-    v = 0
-    shift = 0
-    j = i
-    while j < b.size && j - i < 10
-      x = b[j]
-      v |= (x & 0x7f) << shift
-      j += 1
-      return [v, j] if x < 0x80
-      shift += 7
-    end
-    [-1, -1]
+  rescue Protobuf::DecodeError
+    nil
   end
 
   # :nodoc:

@@ -1,6 +1,6 @@
 # otel
 
-OpenTelemetry for [Quarz](https://quarz.dev): a subscriber of the standard `Trace` module that exports traces over OTLP/HTTP as JSON (quarz-lang/quarz#1213).
+OpenTelemetry for [Quarz](https://quarz.dev): a subscriber of the standard `Trace` module that exports traces over OTLP/HTTP as JSON or protobuf (quarz-lang/quarz#1213). It depends on the protobuf cog (quarz-lang/protobuf), which a program using otel fetches with it.
 
 Libraries report what they do through `Trace`: the standard `HTTP::Server`, `HTTP::Client` and `HTTP::Router`, and the cogs that do (pg's queries, connections and transactions; bezel's routes and actions; divider's enqueues and attempts, as messaging spans). `OTel::Subscriber` records those operations as OpenTelemetry spans and sends them to a collector:
 
@@ -19,6 +19,11 @@ end
   - The protobuf messages are written by hand with the protobuf cog (`OTel::OTLPProtobuf`). No `.proto` is compiled. A real Collector read them as it read the JSON (`test/collector_oracle_test.qz`, opt-in).
   - For a batch of 512 HTTP server spans, the protobuf request is 42% of the JSON one's size (116,668 bytes against 276,012) and takes 1.33× its instructions to encode (55.9M against 41.9M, compiled, quarz main ceee3a8d).
   - `max_export_bytes` counts the bytes of the protocol in use.
+  - The oracle runs weekly in CI (`.github/workflows/collector.yml`), by hand, and on a pull request labelled `collector`, against the release pinned there and checked against `test/otelcol.sha256`. It isn't a check on every pull request.
+- **Partial success:** a server that accepts a request but rejects some of its spans says so in its answer (`partial_success`, read in either protocol).
+  - Those spans are counted in `counts.rejected`, and `counts.exported` is what was sent less them.
+  - The first such answer is warned about once, with the server's message on one line. So is the first one that only warns (no span rejected, a message).
+  - An answer that doesn't parse, or is over 64 KiB, counts nothing: the export succeeded.
 - **Sampling:** `parentbased_always_on` by default (`OTel::Sampler`). An unsampled operation records nothing but passes its decision on in `traceparent`.
 - **Propagation:** `traceparent`, and a `tracestate` received beside a valid `traceparent`, carried unchanged to the children. With `OTEL_PROPAGATORS=tracecontext,xray` (or `propagators: [:tracecontext, :xray]`), AWS's `X-Amzn-Trace-Id` is read too when no valid `traceparent` came (see "Exporting to AWS"); it is never written, so `xray` alone propagates nothing onward: set `tracecontext,xray`. The default is `tracecontext` alone, as before; `none` turns propagation off, and other values (`baggage`, `b3`) are warned about once and left out. A `tracestate` that does not parse, or has more than 32 members, is dropped whole; one over 512 characters loses whole entries, those over 128 characters first, then from the end (W3C Trace Context's limits).
 - **What is exported:** the semantic conventions' attributes (v1.45.0), from one table (`src/mapping.qz`). An error is exported as its class (`error.type`), never its message; a server span whose request bezel answered with a 5xx error page takes the class bezel reports (`bezel.error`), and the status code only when no class is known. A PostgreSQL statement's text is exported for the extended protocol only, since the simple protocol's text may hold values; `OTel::Subscriber.new(simple_statements: true)` exports it for both.
@@ -119,6 +124,6 @@ What the endpoint accepts may differ from its documented limits, and what it acc
 - **A request holding a stale span beside a valid one** is answered 200 with an empty body, and the valid span is stored. Whether the stale one was kept was not seen; a stale span alone is refused (400, above).
 - **No partial-success report and no `Retry-After`** came with any answer.
 
-So `counts.exported` says what the endpoint accepted; the log group shows what it kept.
+So `counts.exported` says what the endpoint accepted (`counts.rejected` stays 0 there); the log group shows what it kept.
 
 A refused answer's text is AWS's own, quoted in the warning as it is. One of them names the account id (`… for account: N`), so a program's log may carry it. An account id is not a credential, and otel does not try to guess which part of a server's message to hide.

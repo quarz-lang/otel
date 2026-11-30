@@ -1,0 +1,56 @@
+# The collector as the oracle (otel#20): test/collector_oracle_test.qz
+# sends one batch to a real OpenTelemetry Collector as JSON and as
+# protobuf and compares what it wrote. Weekly, by hand, and on a pull
+# request labelled `collector`; never on every pull request. It is not a
+# required check, so its failure blocks nothing.
+#
+# The Collector is the core distribution's release named below, checked
+# against the sha256 committed in test/otelcol.sha256 (taken from the
+# release's published checksums) before it runs.
+name: Collector
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+  pull_request:
+    types: [labeled, synchronize]
+
+env:
+  CARGO_TERM_COLOR: always
+  OTELCOL_VERSION: "0.152.0"
+
+permissions:
+  contents: read
+
+jobs:
+  oracle:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'collector')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out this cog
+        uses: actions/checkout@v7
+      - name: Check out Quarz (main), to build it
+        uses: actions/checkout@v7
+        with:
+          repository: quarz-lang/quarz
+          path: .quarz
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .quarz
+      - name: Build Quarz
+        run: |
+          cargo build --release --manifest-path .quarz/Cargo.toml
+          echo "$GITHUB_WORKSPACE/.quarz/target/release" >> "$GITHUB_PATH"
+      - name: Fetch and verify the Collector
+        run: |
+          mkdir -p .otelcol
+          cd .otelcol
+          curl -fsSLO "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v${OTELCOL_VERSION}/otelcol_${OTELCOL_VERSION}_linux_amd64.tar.gz"
+          sha256sum -c ../test/otelcol.sha256
+          tar xzf "otelcol_${OTELCOL_VERSION}_linux_amd64.tar.gz" otelcol
+          echo "OTEL_TEST_COLLECTOR=$GITHUB_WORKSPACE/.otelcol/otelcol" >> "$GITHUB_ENV"
+      - name: The oracle
+        run: quarz test test/collector_oracle_test.qz
