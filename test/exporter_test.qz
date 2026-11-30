@@ -41,7 +41,7 @@ class ExporterTest < Test::Case
     end
   end
 
-  def collecting(&: (String) -> Void) -> Void
+  def collecting(&: (String) -> Void)
     server = HTTP::Server.new(handler, host: "127.0.0.1", port: 0)
     Task.scope do |scope|
       scope.spawn { server.serve }
@@ -52,7 +52,6 @@ class ExporterTest < Test::Case
         server.shutdown
       end
     end
-    nil
   end
 
   def span(n: Int) -> OTel::OTLP::SpanData
@@ -170,7 +169,7 @@ class ExporterTest < Test::Case
   end
 
   # A server that accepts and closes each connection at once.
-  def resetting(&: (String) -> Void) -> Void
+  def resetting(&: (String) -> Void)
     listener = TCPServer.new("127.0.0.1", 0)
     Task.scope do |scope|
       scope.spawn do
@@ -187,7 +186,6 @@ class ExporterTest < Test::Case
         listener.close
       end
     end
-    nil
   end
 
   def test_a_reset_connection_is_retried_then_dropped
@@ -259,7 +257,7 @@ class ExporterTest < Test::Case
   end
 
   # A server that answers every export with `res`.
-  def answering(res: HTTP::Server::Response, &: (String) -> Void) -> Void
+  def answering(res: HTTP::Server::Response, &: (String) -> Void)
     server = HTTP::Server.new(HTTP.handler do |req|
       # (Bytes: a protobuf request is no text.)
       req.body.read_bytes
@@ -273,7 +271,6 @@ class ExporterTest < Test::Case
         server.shutdown
       end
     end
-    nil
   end
 
   # A batch whose exporter speaks `protocol`, its warnings collected.

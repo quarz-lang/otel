@@ -71,9 +71,8 @@ class Span
   def name -> String = @name.get
 
   # :nodoc:
-  def rename(name: String) -> Void
+  def rename(name: String)
     @name.set(name)
-    nil
   end
 
   # :nodoc:
@@ -87,24 +86,21 @@ class Span
   def error_class -> String? = @error_class.get
 
   # Notes [error_class].
-  def note_error_class(name: String) -> Void
+  def note_error_class(name: String)
     @error_class.set(name)
-    nil
   end
 
   # :nodoc:
-  def add_attribute(key: String, value: OTLP::Value) -> Void
+  def add_attribute(key: String, value: OTLP::Value)
     @attributes.update { |a| a.reject { |kv| kv[0] == key }.push([key, value]) }
-    nil
   end
 
   # :nodoc:
   def events -> Array[OTLP::EventData] = @events.get
 
   # :nodoc:
-  def add_event(e: OTLP::EventData) -> Void
+  def add_event(e: OTLP::EventData)
     @events.update { |a| a.push(e) }
-    nil
   end
 
   # The wall-clock time the span started, in nanoseconds since the epoch.

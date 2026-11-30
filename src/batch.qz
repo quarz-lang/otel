@@ -98,7 +98,7 @@ class Batch
 
   # The batch task: sends batches until the queue is closed and empty.
   # Run it in a task of its own (or through `Bezel.serve(also:)`).
-  def run -> Void
+  def run
     begin
       while (first = @queue.receive?)
         batch = [first]
@@ -129,7 +129,6 @@ class Batch
     ensure
       @done.try_send(true)
     end
-    nil
   end
 
   # Closes the queue (later spans are dropped and counted) and waits, at
@@ -150,7 +149,7 @@ class Batch
   end
 
   # :nodoc:
-  def export_batch(batch: Array[OTLP::SpanData]) -> Void
+  def export_batch(batch: Array[OTLP::SpanData])
     deadline = @deadline.value
     if (d = deadline) && Time.monotonic >= d
       failed(batch.size, "the shutdown's grace ran out")
@@ -198,13 +197,13 @@ class Batch
   end
 
   # :nodoc:
-  def failed(n: Int, reason: String) -> Void
+  def failed(n: Int, reason: String)
     @counts.update { |c| c.with(dropped_export_failed: c.dropped_export_failed + n) }
     warn_once("export failed", "otel: an export failed (#{reason}); its spans were dropped")
   end
 
   # :nodoc:
-  def warn_once(kind: String, message: String) -> Void
+  def warn_once(kind: String, message: String)
     first = false
     @warned.update do |a|
       first = !a.include?(kind)
