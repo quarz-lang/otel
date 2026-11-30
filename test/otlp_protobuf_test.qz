@@ -119,10 +119,10 @@ class OTLPProtobufTest < Test::Case
   end
 
   def any_value(r: Protobuf::Reader) -> Hash[String, Object]
-    f = r.next?.as(Protobuf::Field)
+    f = r.next
     case f.number
     when 1 then {"stringValue" => r.string}
-    when 2 then {"boolValue" => r.varint != 0}
+    when 2 then {"boolValue" => r.bool}
     when 3 then {"intValue" => r.varint.to_s}
     when 4 then {"doubleValue" => OTel::OTLP.double(r.double)}
     else
