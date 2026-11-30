@@ -313,7 +313,8 @@ class Subscriber
   # - `OTEL_QUARZ_PROPAGATE_TO`: Quarz's own variable too: a
   #   comma-separated list of [#initialize]'s `propagate_to` hosts; unset
   #   or empty, every host (so "no host" needs the keyword, `[]`); an
-  #   entry that is not a host is warned about and left out;
+  #   entry that is not a host is warned about and left out, so a set
+  #   variable with no valid entry propagates to no host;
   # - `OTEL_PROPAGATORS` (`tracecontext,xray`; `none` for none; unset or
   #   empty, `tracecontext`): a value it does not know (`baggage`, `b3`)
   #   is warned about once and left out;

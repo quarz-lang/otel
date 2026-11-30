@@ -365,6 +365,8 @@ class SubscriberTest < Test::Case
     assert_equal(0, warnings.value.size)
     assert_equal(["ok.internal"], OTel::Subscriber.propagate_hosts("a:1,ok.internal,x*", warn))
     assert_equal(2, warnings.value.size)
+    # A set variable with no valid entry: no host (the safe side), not nil.
+    assert_true(OTel::Subscriber.propagate_hosts("a:1", warn).as(Array[String]).empty?)
     assert_true(warnings.value.all? { |m| m.include?("OTEL_QUARZ_PROPAGATE_TO") })
     env = {"OTEL_QUARZ_PROPAGATE_TO" => "api.internal"}
     from_var = OTel::Subscriber.from_env(env, warn: warn).as(OTel::Subscriber)
@@ -374,6 +376,12 @@ class SubscriberTest < Test::Case
     assert_false(keyword.propagates_to?("api.internal"))
     unset = OTel::Subscriber.from_env({}, warn: warn).as(OTel::Subscriber)
     assert_true(unset.propagates_to?("anything.example"))
+    # `[]` over a set variable: no host (an empty array does not fall
+    # through to the variable); and `exclude_paths: []` over its own.
+    nowhere = OTel::Subscriber.from_env(env, propagate_to: [], warn: warn).as(OTel::Subscriber)
+    assert_false(nowhere.propagates_to?("api.internal"))
+    kept = OTel::Subscriber.from_env({"OTEL_QUARZ_EXCLUDED_PATHS" => "/healthz"}, exclude_paths: [], warn: warn).as(OTel::Subscriber)
+    assert_false(kept.excluded?("/healthz"))
   end
 
   # tracestate: from extract beside a valid traceparent, carried to the

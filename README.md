@@ -31,7 +31,8 @@ end
   - A call to another host is recorded as any; its request just carries no trace headers. Each redirect hop is decided by its own host.
   - `[]` sends them to no host; nil (the default) to every host, as before.
   - This follows W3C Trace Context's "Security Considerations" ("Information Exposure": keep `tracestate` out of requests to external systems) and its privacy section's trust boundaries. Incoming trace context is the listener's to refuse: `HTTP::Server.new(…, trust_trace_context: false)` (being added to std), with which the requests start traces of their own.
-  - `OTEL_QUARZ_PROPAGATE_TO` is Quarz's own variable, comma-separated. Unset or empty means every host, so "no host" needs the keyword. A bad entry is warned about and left out, and the keyword replaces the variable.
+  - `OTEL_QUARZ_PROPAGATE_TO` is Quarz's own variable, comma-separated. Unset or empty means every host, so "no host" needs the keyword. A bad entry is warned about and left out, so a set variable with no valid entry propagates to no host. The keyword replaces the variable.
+  - An IPv6 literal cannot be listed, since `:` is refused (no port); name such a host by its name.
 - **No flush at exit:** call `shutdown(grace)`, or run the subscriber as a service of the application.
 
 ## Exporting to AWS (CloudWatch and X-Ray)
