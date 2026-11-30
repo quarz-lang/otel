@@ -154,7 +154,7 @@ class Subscriber
     span.extra.each { |kv| route = kv[1].to_s if kv[0] == "http.route" }
     span.rename(Mapping.span_name(span.operation, attrs, route))
     exported = Mapping.attributes(span.operation, attrs, @simple_statements) + span.extra
-    failed, type, cancelled = Mapping.outcome(span.operation, attrs, error)
+    failed, type, cancelled = Mapping.outcome(span.operation, attrs, error, span.error_class)
     if (t = type)
       et: [String, OTLP::Value] = ["error.type", t]
       exported = exported.push(et)
@@ -183,6 +183,12 @@ class Subscriber
       end
     when "bezel.action"
       span.add_attribute("code.function.name", "#{attrs["controller"]?}##{attrs["action"]?}")
+    when "bezel.error"
+      # (An event of the span, and its class kept for the span's
+      # `error.type` when the page is a 5xx: Mapping.outcome.)
+      cls = attrs["class"]?
+      span.note_error_class(cls.to_s) unless cls.nil?
+      span.add_event(OTLP::EventData.new(span.now_ns, name, Mapping.event_attributes(name, attrs)))
     else
       span.add_event(OTLP::EventData.new(span.now_ns, name, Mapping.event_attributes(name, attrs)))
     end
