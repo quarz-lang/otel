@@ -1,0 +1,75 @@
+require "test"
+
+# X-Amzn-Trace-Id: the forms AWS's pages show (Elastic Load Balancing's
+# request tracing, X-Ray's concepts) and the rules of OTel::XRay.
+class XRayTest < Test::Case
+  ROOT = "1-5759e988-bd862e3fe1be46a994272793"
+  TRACE = "5759e988bd862e3fe1be46a994272793"
+
+  def parse(text: String?) -> OTel::XRay::Header? = OTel::XRay.parse?(text)
+
+  def header(text: String) -> OTel::XRay::Header = parse(text).as(OTel::XRay::Header)
+
+  # X-Ray's example: the trace id is the 32 digits together.
+  def test_the_sdk_form
+    h = header("Root=#{ROOT};Parent=53995c3f42cd8ad8;Sampled=1")
+    assert_equal(TRACE, h.trace_id.hex)
+    assert_equal("53995c3f42cd8ad8", h.parent_id.as(Bytes).hex)
+    assert_equal(true, h.sampled)
+    assert_equal(false, header("Root=#{ROOT};Parent=53995c3f42cd8ad8;Sampled=0").sampled)
+    assert_nil(header("Root=#{ROOT};Parent=53995c3f42cd8ad8;Sampled=?").sampled)
+    assert_nil(header("Root=#{ROOT};Parent=53995c3f42cd8ad8").sampled)
+  end
+
+  # A load balancer's: a Root, no Parent; with a Root already there it
+  # puts its own Self first (the page's Self has 23 digits: ignored
+  # whatever its form, as any field but the three).
+  def test_the_load_balancer_forms
+    h = header("Root=1-67891233-abcdef012345678912345678")
+    assert_equal("67891233abcdef012345678912345678", h.trace_id.hex)
+    assert_nil(h.parent_id)
+    assert_nil(h.sampled)
+    s = header("Self=1-67891233-12456789abcdef012345678;Root=1-67891233-abcdef012345678912345678;CalledFrom=app")
+    assert_equal("67891233abcdef012345678912345678", s.trace_id.hex)
+    assert_nil(s.parent_id)
+  end
+
+  # Sampled counts only beside a Parent: with none, the sampler decides.
+  def test_sampled_without_a_parent_is_not_kept
+    assert_nil(header("Root=#{ROOT};Sampled=0").sampled)
+    assert_nil(header("Root=#{ROOT};Sampled=1").sampled)
+  end
+
+  def test_lenient_where_it_is_not_read
+    h = header(" Root=#{ROOT.upcase.sub("1-", "1-")} ;\tParent=53995C3F42CD8AD8\t; Lineage=a87bd80c:1|68fd508a:5 ; ;x=;noequals")
+    assert_equal(TRACE, h.trace_id.hex)
+    assert_equal("53995c3f42cd8ad8", h.parent_id.as(Bytes).hex)
+    assert_nil(h.sampled)
+  end
+
+  def test_refused
+    [
+      nil,
+      "",
+      "Parent=53995c3f42cd8ad8;Sampled=1",                        # no Root
+      "Root=2-5759e988-bd862e3fe1be46a994272793",                 # version 2
+      "Root=1-5759e988-bd862e3fe1be46a99427279",                  # 23 digits
+      "Root=1-5759e988-bd862e3fe1be46a9942727933",                # 25 digits
+      "Root=1-5759e98-bd862e3fe1be46a994272793",                  # 7 digits of time
+      "Root=1-00000000-000000000000000000000000",                 # zeros
+      "Root=15759e988bd862e3fe1be46a994272793",                   # no dashes
+      "root=#{ROOT}",                                             # names are case-sensitive
+      "Root=#{ROOT};Root=1-67891233-abcdef012345678912345678",    # two Roots
+      "Root=#{ROOT};Parent=53995c3f42cd8ad",                      # short Parent
+      "Root=#{ROOT};Parent=0000000000000000",                     # zero Parent
+      "Root=#{ROOT};Parent=53995c3f42cd8ad8;Parent=53995c3f42cd8ad9",
+      "Root=#{ROOT};Parent=53995c3f42cd8ad8;Sampled=yes",
+      "Root=#{ROOT};Sampled=1;Sampled=0",
+      "Root=#{ROOT},Root=1-67891233-abcdef012345678912345678",    # two header lines joined
+      "Root=#{ROOT};x=#{"a" * 1024}",                             # over MAX_LENGTH
+    ].each { |t| assert_nil(parse(t), t.inspect) }
+    # At the bound itself, read.
+    pad = "Root=#{ROOT};x="
+    assert_false(parse(pad + "a" * (OTel::XRay::MAX_LENGTH - pad.size)).nil?)
+  end
+end

@@ -1,0 +1,92 @@
+# AWS X-Ray's tracing header, `X-Amzn-Trace-Id`, as the subscriber reads
+# it when `xray` is among its propagators: what a load balancer, API
+# Gateway, Lambda or an X-Ray SDK sends, read for the trace id and the
+# parent when no valid `traceparent` came. It is never written.
+#
+# The header is `;`-separated `Field=value` pairs. Of the
+# fields, only three are read, each strictly; every other field
+# (`Self`, `Lineage`, `CalledFrom`, any an application adds) is ignored
+# whatever its form:
+#
+# - `Root`, required: `1-` + 8 hex digits (the epoch) + `-` + 24 hex
+#   digits, either case, not all zeros. The trace id is the 32 digits
+#   together: the 16 bytes of W3C's id (X-Ray's "W3C trace ID ...
+#   formatted as `1-4efaaf4d-1e8720b39541901950019ee5`").
+# - `Parent`: 16 hex digits, not all zeros, the sender's span.
+# - `Sampled`: `1`, `0` or `?` (undecided). It is kept only beside a
+#   `Parent`: with no parent the sampler decides, as for a new trace.
+#
+# The whole header is ignored (nil) for any of these:
+#
+# - a missing, malformed or second `Root`;
+# - a malformed or second `Parent` or `Sampled`;
+# - a comma (two header lines joined);
+# - more than [MAX_LENGTH] characters.
+#
+# Field names are case-sensitive, as AWS writes them; spaces and tabs
+# around a field are ignored.
+#
+# ```
+# h = OTel::XRay.parse?("Root=1-5759e988-bd862e3fe1be46a994272793;Parent=53995c3f42cd8ad8;Sampled=1")
+# h.nil?                          # => false
+# OTel::XRay.parse?("Self=1-67891233-12456789abcdef012345678;Root=1-67891233-abcdef012345678912345678").nil?   # => false
+# OTel::XRay.parse?("Root=2-5759e988-bd862e3fe1be46a994272793")   # => nil
+# ```
+module XRay
+  # The longest header read; a longer one is ignored before any work per
+  # field.
+  MAX_LENGTH = 1024
+
+  ROOT = /\A1-([0-9a-fA-F]{8})-([0-9a-fA-F]{24})\z/
+  PARENT = /\A[0-9a-fA-F]{16}\z/
+
+  # What a header gives: the trace id (16 bytes), the parent's span id
+  # (8 bytes; nil for a header with no `Parent`, a load balancer's), and
+  # the parent's sampling decision (nil when undecided, or with no
+  # parent).
+  data Header = (trace_id: Bytes, parent_id: Bytes?, sampled: Bool?)
+
+  # The header `text` read as above, or nil.
+  def self.parse?(text: String?) -> Header?
+    t = text
+    return nil if t.nil?
+    # (The bounds first: the header is the network's.)
+    return nil if t.size > MAX_LENGTH || t.include?(",")
+    root: Bytes? = nil
+    parent: Bytes? = nil
+    sampled: Bool? = nil
+    seen_sampled = false
+    t.split(";").each do |raw|
+      f = raw.strip
+      next if f.empty?
+      k, sep, v = f.partition("=")
+      next if sep.empty?
+      if k == "Root"
+        return nil unless root.nil?
+        m = v.match(ROOT)
+        return nil if m.nil?
+        id = Bytes.from_hex("#{m[1] || ""}#{m[2] || ""}".downcase)
+        return nil if id.to_a.all? { |b| b == 0 }
+        root = id
+      elsif k == "Parent"
+        return nil unless parent.nil? && v.match?(PARENT)
+        p = Bytes.from_hex(v.downcase)
+        return nil if p.to_a.all? { |b| b == 0 }
+        parent = p
+      elsif k == "Sampled"
+        return nil if seen_sampled
+        seen_sampled = true
+        if v == "1"
+          sampled = true
+        elsif v == "0"
+          sampled = false
+        elsif v != "?"
+          return nil
+        end
+      end
+    end
+    r = root
+    return nil if r.nil?
+    Header.new(r, parent, parent.nil? ? nil : sampled)
+  end
+end

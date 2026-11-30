@@ -16,7 +16,7 @@ end
 
 - **Configuration:** `OTel::Subscriber.from_env` reads the specification's `OTEL_*` variables: the service name and the resource, the endpoint, headers and timeout, the sampler, and the batch's sizes and delay. Each can be given as a keyword instead, and the keyword wins. `OTEL_SDK_DISABLED=true` gives nil. Only `http/json` is supported.
 - **Sampling:** `parentbased_always_on` by default (`OTel::Sampler`). An unsampled operation records nothing but passes its decision on in `traceparent`.
-- **Propagation:** `traceparent`, and a `tracestate` received beside a valid `traceparent`, carried unchanged to the children. A `tracestate` that does not parse, or has more than 32 members, is dropped whole; one over 512 characters loses whole entries, those over 128 characters first, then from the end (W3C Trace Context's limits).
+- **Propagation:** `traceparent`, and a `tracestate` received beside a valid `traceparent`, carried unchanged to the children. With `OTEL_PROPAGATORS=tracecontext,xray` (or `propagators: [:tracecontext, :xray]`), AWS's `X-Amzn-Trace-Id` is read too when no valid `traceparent` came (see "Exporting to AWS"); it is never written, so `xray` alone propagates nothing onward: set `tracecontext,xray`. The default is `tracecontext` alone, as before; `none` turns propagation off, and other values (`baggage`, `b3`) are warned about once and left out. A `tracestate` that does not parse, or has more than 32 members, is dropped whole; one over 512 characters loses whole entries, those over 128 characters first, then from the end (W3C Trace Context's limits).
 - **What is exported:** the semantic conventions' attributes (v1.45.0), from one table (`src/mapping.qz`). An error is exported as its class (`error.type`), never its message. A PostgreSQL statement's text is exported for the extended protocol only, since the simple protocol's text may hold values; `OTel::Subscriber.new(simple_statements: true)` exports it for both.
 - **Nothing waits:** finished spans go on a bounded queue (2048 by default). A full queue drops spans and counts them (`counts`). The exporter's own requests are not traced.
 - **No flush at exit:** call `shutdown(grace)`, or run the subscriber as a service of the application.
@@ -69,6 +69,14 @@ The resource attributes AWS reads ([Application Signals on EC2](https://docs.aws
 For example, `OTEL_RESOURCE_ATTRIBUTES=service.name=shop,deployment.environment=prod,aws.log.group.names=/shop/app`.
 
 Spans go to the `aws/spans` log group; the `x-aws-log-group` and `x-aws-log-stream` headers send them to others (put them in `headers:` or the variable). That needs `logs:PutLogEvents` and `logs:CreateLogStream` there.
+
+**Joining AWS's traces** (`OTEL_PROPAGATORS=tracecontext,xray`): a request that comes through an Application Load Balancer, API Gateway or Lambda carries `X-Amzn-Trace-Id`. It is read when no valid `traceparent` came (`OTel::XRay.parse?`):
+
+- A load balancer's header has a `Root` and no `Parent`, since the load balancer sends no spans of its own ([Request tracing for your Application Load Balancer](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-request-tracing.html)). The server span is then a root span with the header's trace id, the one the load balancer logs ("If you enable access logs, the contents of the X-Amzn-Trace-Id header are logged"); the sampler decides as for a new trace.
+- An X-Ray SDK's has a `Parent` and `Sampled` too, and they become the span's parent and its decision. `Sampled` without a `Parent` is not followed.
+- A malformed header, or one with two `Root`s, is ignored whole.
+
+The header is trusted as `traceparent` is: a client can send either, and a load balancer keeps a client's `Root`, adding its own `Self`. AWS's advice: "Your application can remove `X-Amzn-Trace-Id` from incoming requests to avoid issues caused by users adding trace IDs or sampling decisions to their requests" ([X-Ray concepts](https://docs.aws.amazon.com/xray/latest/devguide/xray-concepts.html)).
 
 When it fails:
 
