@@ -1,3 +1,4 @@
+require "http"
 require "trace"
 
 # A `Trace` subscriber that records the operations libraries report as
@@ -47,6 +48,8 @@ class Subscriber
   @simple_statements: Bool
   @tracecontext: Bool
   @xray: Bool
+  @exclude_exact: Array[String]
+  @exclude_prefixes: Array[String]
 
   # The propagators known: W3C's `traceparent` and `tracestate`
   # (extracted and injected), and X-Ray's `X-Amzn-Trace-Id` (extracted
@@ -65,7 +68,22 @@ class Subscriber
   # subscriber reads and writes (`[:tracecontext]` by default; `[]` for
   # none).
   #
-  # Raises [ArgumentError] for a propagator it does not know.
+  # `exclude_paths` are the paths of server requests recorded by no
+  # span: a load balancer's health check (`["/healthz"]`). A request's
+  # path (`http.server.request`'s, as the server gives it: without its
+  # query, not normalized) is matched against each entry: exactly, or,
+  # for an entry ending in `/*` (`/internal/*`), as a prefix (every path
+  # below `/internal/`, not `/internal` itself nor `/internalx`). Such a
+  # request is
+  # unsampled, and so is everything under it (its handler's queries and
+  # calls, the tasks it spawns), whatever the sampler, and whatever
+  # sampled `traceparent` it came with; a call it makes carries
+  # `traceparent` with the trace unsampled. It is not "dropped": the
+  # counts do not see it.
+  #
+  # Raises [ArgumentError] for a propagator it does not know, and for an
+  # excluded path that does not start with `/` or that holds a `*`
+  # anywhere but in a final `/*` (reserved).
   def initialize(*, service_name: String = "unknown_service:quarz",
                  endpoint: String = "http://localhost:4318/v1/traces", headers: Hash[String, String] = {},
                  sampler: Sampler = Sampler::ParentBased.new(Sampler::AlwaysOn), timeout: Duration = 10.seconds,
@@ -73,8 +91,21 @@ class Subscriber
                  resource: Array[[String, OTLP::Value]] = [], simple_statements: Bool = false,
                  max_export_bytes: Int? = nil,
                  prepare: (shareable (HTTP::Client::Request) -> HTTP::Client::Request)? = nil,
-                 propagators: Array[Symbol] = [:tracecontext],
+                 propagators: Array[Symbol] = [:tracecontext], exclude_paths: Array[String] = [],
                  warn: shareable (String) -> Void = ->(m: String) { STDERR.puts(m) })
+    exact: Array[String] = []
+    prefixes: Array[String] = []
+    exclude_paths.each do |p|
+      bad = Subscriber.excluded_path_error(p)
+      raise ArgumentError.new(bad) unless bad.nil?
+      if p.end_with?("/*")
+        prefixes = prefixes.push(p[0...(p.size - 1)])
+      else
+        exact = exact.push(p)
+      end
+    end
+    @exclude_exact = exact
+    @exclude_prefixes = prefixes
     propagators.each do |p|
       raise ArgumentError.new("otel: unknown propagator #{p.inspect} (#{PROPAGATORS.join(", ")})") unless PROPAGATORS.include?(p)
     end
@@ -113,6 +144,7 @@ class Subscriber
     parent_id: Bytes? = nil
     parent_sampled: Bool? = nil
     state: String? = nil
+    suppressed = false
     if (h = extract)
       # (The tracestate only beside a valid traceparent: W3C's processing
       # model deletes it otherwise.)
@@ -137,12 +169,20 @@ class Subscriber
       parent_id = cur.span_id
       parent_sampled = cur.sampled
       state = cur.tracestate
+      suppressed = cur.suppressed
+    end
+    # (Before the sampler, which may sample a child of an unsampled span:
+    # `AlwaysOn`, `TraceIdRatio`. The payload read typed: no attributes
+    # are built for the check.)
+    unless suppressed || (@exclude_exact.empty? && @exclude_prefixes.empty?) || name != "http.server.request"
+      req = payload.as?(HTTP::Server::RequestEvent)
+      suppressed = !req.nil? && excluded?(req.path)
     end
     tid = trace_id || @ids.trace_id
-    sampled = @sampler.sample?(tid, parent_sampled)
+    sampled = suppressed ? false : @sampler.sample?(tid, parent_sampled)
     span_name = sampled ? Mapping.span_name(name, payload.attributes, nil) : name
     Span.new(tid, @ids.span_id, parent_id, sampled, state, name, Mapping.kind(kind), Span.time_ns(Time.now),
-             Time.monotonic, span_name)
+             Time.monotonic, span_name, suppressed)
   end
 
   def finish(token: Shareable?, payload: Trace::Payload, error: Exception?) -> Void
@@ -207,9 +247,10 @@ class Subscriber
   # keywords `service_name`, `endpoint`, `headers` and `sampler`, when
   # given, take the place of their variables; `simple_statements`,
   # `max_export_bytes` and `prepare` are [#initialize]'s, with no
-  # variable of their own, and `propagators` takes the place of
-  # `OTEL_PROPAGATORS`; the timeout and the batch's sizes and delay
-  # come from the environment or their defaults.
+  # variable of their own; `propagators` and `exclude_paths` take the
+  # place of `OTEL_PROPAGATORS` and `OTEL_QUARZ_EXCLUDED_PATHS`; the
+  # timeout and the batch's sizes and delay come from the environment
+  # or their defaults.
   #
   # - `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` (`k=v,k=v`,
   #   percent-decoded);
@@ -222,6 +263,11 @@ class Subscriber
   # - `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, else `OTEL_EXPORTER_OTLP_PROTOCOL`:
   #   `http/json` only; another raises [ArgumentError] naming it;
   # - `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` ([Sampler.parse]);
+  # - `OTEL_QUARZ_EXCLUDED_PATHS`: Quarz's own variable, not the
+  #   specification's: a comma-separated list of [#initialize]'s
+  #   `exclude_paths` (exact paths and `/*` prefixes, matched against a
+  #   server request's path only); an entry that is not one is warned
+  #   about and left out;
   # - `OTEL_PROPAGATORS` (`tracecontext,xray`; `none` for none; unset or
   #   empty, `tracecontext`): a value it does not know (`baggage`, `b3`)
   #   is warned about once and left out;
@@ -234,7 +280,7 @@ class Subscriber
                     headers: Hash[String, String]? = nil, sampler: Sampler? = nil, simple_statements: Bool = false,
                     max_export_bytes: Int? = nil,
                     prepare: (shareable (HTTP::Client::Request) -> HTTP::Client::Request)? = nil,
-                    propagators: Array[Symbol]? = nil,
+                    propagators: Array[Symbol]? = nil, exclude_paths: Array[String]? = nil,
                     warn: shareable (String) -> Void = ->(m: String) { STDERR.puts(m) }) -> Subscriber?
     return nil if (env["OTEL_SDK_DISABLED"]? || "").strip.downcase == "true"
     protocol = env["OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"]? || env["OTEL_EXPORTER_OTLP_PROTOCOL"]?
@@ -260,7 +306,40 @@ class Subscriber
                    delay: Subscriber.ms(env, "OTEL_BSP_SCHEDULE_DELAY", warn) || 5.seconds,
                    resource: resource, simple_statements: simple_statements, max_export_bytes: max_export_bytes,
                    prepare: prepare, propagators: propagators || Subscriber.propagators(env["OTEL_PROPAGATORS"]?, warn),
+                   exclude_paths: exclude_paths || Subscriber.excluded_paths(env["OTEL_QUARZ_EXCLUDED_PATHS"]?, warn),
                    warn: warn)
+  end
+
+  # Whether a server request's path is one of `exclude_paths`.
+  def excluded?(path: String) -> Bool = @exclude_exact.include?(path) || @exclude_prefixes.any? { |p| path.start_with?(p) }
+
+  # :nodoc:
+  # Why `entry` is no excluded path, or nil when it is one.
+  def self.excluded_path_error(entry: String) -> String?
+    return "otel: an excluded path starts with /: #{entry.inspect}" unless entry.start_with?("/")
+    star = entry.index("*")
+    return nil if star.nil?
+    return nil if star == entry.size - 1 && entry.end_with?("/*")
+    "otel: * is reserved in an excluded path but as a final /* (a prefix): #{entry.inspect}"
+  end
+
+  # :nodoc:
+  # `OTEL_QUARZ_EXCLUDED_PATHS` as [from_env] reads it: comma-separated,
+  # each entry trimmed, empty ones skipped, a bad one warned about and
+  # left out.
+  def self.excluded_paths(text: String?, warn: shareable (String) -> Void) -> Array[String]
+    out: Array[String] = []
+    (text || "").split(",").each do |raw|
+      e = raw.strip
+      next if e.empty?
+      bad = Subscriber.excluded_path_error(e)
+      if bad.nil?
+        out = out.push(e)
+      else
+        warn.call("#{bad} (OTEL_QUARZ_EXCLUDED_PATHS); left out")
+      end
+    end
+    out
   end
 
   # :nodoc:
