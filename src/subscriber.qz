@@ -69,8 +69,8 @@ class Subscriber
   # (`db.query.text`), whose text may hold the values the program put in
   # it: off by default. `propagators` are those of [PROPAGATORS] the
   # subscriber reads and writes (`[:tracecontext]` by default; `[]` for
-  # none). `protocol` is the exporter's ([Exporter::PROTOCOLS]: `:json`,
-  # the default, or `:protobuf`).
+  # none). `protocol` is the exporter's ([Exporter::PROTOCOLS]:
+  # `:protobuf`, the default, or `:json`).
   #
   # `exclude_paths` are the paths of server requests recorded by no
   # span: a load balancer's health check (`["/healthz"]`). A request's
@@ -107,7 +107,7 @@ class Subscriber
                  max_export_bytes: Int? = nil,
                  prepare: (shareable (HTTP::Client::Request) -> HTTP::Client::Request)? = nil,
                  propagators: Array[Symbol] = [:tracecontext], exclude_paths: Array[String] = [],
-                 propagate_to: Array[String]? = nil, protocol: Symbol = :json,
+                 propagate_to: Array[String]? = nil, protocol: Symbol = :protobuf,
                  warn: shareable (String) -> Void = ->(m: String) { STDERR.puts(m) })
     exact: Array[String] = []
     prefixes: Array[String] = []
@@ -332,7 +332,7 @@ class Subscriber
   # - `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, else `OTEL_EXPORTER_OTLP_TIMEOUT`
   #   (milliseconds);
   # - `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, else `OTEL_EXPORTER_OTLP_PROTOCOL`:
-  #   `http/json` (the default) or `http/protobuf`; another (`grpc`)
+  #   `http/protobuf` (the default) or `http/json`; another (`grpc`)
   #   raises [ArgumentError] naming it;
   # - `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` ([Sampler.parse]);
   # - `OTEL_QUARZ_EXCLUDED_PATHS`: Quarz's own variable, not the
@@ -464,8 +464,8 @@ class Subscriber
   # `OTEL_EXPORTER_OTLP_PROTOCOL` as [from_env] reads it.
   def self.protocol(text: String?) -> Symbol
     t = (text || "").strip
-    return :json if t.empty? || t == "http/json"
-    return :protobuf if t == "http/protobuf"
+    return :protobuf if t.empty? || t == "http/protobuf"
+    return :json if t == "http/json"
     raise ArgumentError.new("otel: OTLP protocol #{t.inspect} is not supported (http/json or http/protobuf)")
   end
 

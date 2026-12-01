@@ -61,7 +61,9 @@ class ExporterTest < Test::Case
 
   def exporter(url: String, retries: Int = 3, timeout: Duration = 10.seconds,
                prepare: (shareable (HTTP::Client::Request) -> HTTP::Client::Request)? = nil) -> OTel::Exporter
-    OTel::Exporter.new(url, {"x-key" => "secret-value"}, timeout: timeout, retries: retries, backoff: 1.ms, prepare: prepare)
+    # (JSON: these tests read the bodies the stand-in received.)
+    OTel::Exporter.new(url, {"x-key" => "secret-value"}, timeout: timeout, retries: retries, backoff: 1.ms, prepare: prepare,
+                       protocol: :json)
   end
 
   # A `prepare` that signs each attempt with the next number, as a

@@ -98,8 +98,11 @@ class CollectorOracleTest < Test::Case
     col = Process.spawn(bin.as(String), "--config=#{File.join(dir, "config.yaml")}", stdout: :null, stderr: :null)
     begin
       url = "http://127.0.0.1:#{port}/v1/traces"
-      json = OTel::Exporter.new(url, retries: 0, timeout: 2.seconds)
-      pb = OTel::Exporter.new(url, retries: 0, timeout: 2.seconds, protocol: :protobuf)
+      json = OTel::Exporter.new(url, retries: 0, timeout: 2.seconds, protocol: :json)
+      # (The default protocol, protobuf since otel#20: the run checks what
+      # an application that sets nothing sends.)
+      pb = OTel::Exporter.new(url, retries: 0, timeout: 2.seconds)
+      assert_equal(:protobuf, pb.protocol)
       up = false
       100.times do
         break if up

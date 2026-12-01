@@ -1,6 +1,6 @@
 # otel
 
-OpenTelemetry for [Quarz](https://quarz.dev): a subscriber of the standard `Trace` module that exports traces over OTLP/HTTP as JSON or protobuf (quarz-lang/quarz#1213). It depends on the protobuf cog (quarz-lang/protobuf), which a program using otel fetches with it.
+OpenTelemetry for [Quarz](https://quarz.dev): a subscriber of the standard `Trace` module that exports traces over OTLP/HTTP as protobuf (the default) or JSON (quarz-lang/quarz#1213). It depends on the protobuf cog (quarz-lang/protobuf), which a program using otel fetches with it.
 
 Libraries report what they do through `Trace`: the standard `HTTP::Server`, `HTTP::Client` and `HTTP::Router`, and the cogs that do (pg's queries, connections and transactions; bezel's routes and actions; divider's enqueues and attempts, as messaging spans). `OTel::Subscriber` records those operations as OpenTelemetry spans and sends them to a collector:
 
@@ -15,9 +15,10 @@ end
 ```
 
 - **Configuration:** `OTel::Subscriber.from_env` reads the specification's `OTEL_*` variables: the service name and the resource, the endpoint, headers and timeout, the sampler, and the batch's sizes and delay. Each can be given as a keyword instead, and the keyword wins. `OTEL_SDK_DISABLED=true` gives nil.
-- **Protocol:** `http/json` by default; `http/protobuf` with `OTEL_EXPORTER_OTLP_PROTOCOL` (or `_TRACES_PROTOCOL`), or with `protocol: :protobuf`. gRPC isn't spoken; `grpc` raises `ArgumentError`.
+- **Protocol:** `http/protobuf` by default (`application/x-protobuf`). For JSON, set `OTEL_EXPORTER_OTLP_PROTOCOL=http/json` (or `_TRACES_PROTOCOL`), or pass `protocol: :json`. gRPC isn't spoken; `grpc` raises `ArgumentError`.
+  - **Changed (otel#20, breaking on the wire):** the default was `http/json`. An application that sets no protocol now sends protobuf with no change of its code. Its endpoint must take `application/x-protobuf`, as OTLP/HTTP endpoints do (the Collector, AWS's below); set `http/json` to keep JSON.
   - The protobuf messages are written by hand with the protobuf cog (`OTel::OTLPProtobuf`). No `.proto` is compiled. A real Collector read them as it read the JSON (`test/collector_oracle_test.qz`, opt-in).
-  - For a batch of 512 HTTP server spans, the protobuf request is 42% of the JSON one's size (116,668 bytes against 276,012) and takes 1.33× its instructions to encode (55.9M against 41.9M, compiled, quarz main ceee3a8d).
+  - For a batch of 512 HTTP server spans, the protobuf request is 42% of the JSON one's size (116,668 bytes against 276,012) and takes 0.80× its instructions to encode (33.2M against 41.4M, compiled, quarz main 530ce76f).
   - `max_export_bytes` counts the bytes of the protocol in use.
   - The oracle runs weekly in CI (`.github/workflows/collector.yml`), by hand, and on a pull request labelled `collector`, against the release pinned there and checked against `test/otelcol.sha256`. It isn't a check on every pull request.
 - **Partial success:** a server that accepts a request but rejects some of its spans says so in its answer (`partial_success`, read in either protocol).
@@ -77,7 +78,7 @@ In the account:
 
 What the endpoint takes:
 
-- JSON (the only encoding otel sends), uncompressed: gzip is not supported here yet.
+- `application/x-protobuf` (otel's default) or `application/json`: "The endpoint accepts `application/x-protobuf` and `application/json` payloads". Uncompressed: gzip is not supported here yet.
 - Per request, at most 5 MB uncompressed and 10,000 spans.
   - `max_export_bytes: 5_000_000` splits a larger batch and drops (and counts, `counts.dropped_too_large`) a span that alone is larger.
   - `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` (512 by default) must stay at 10,000 or below; otel does not clamp it.

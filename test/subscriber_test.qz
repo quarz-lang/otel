@@ -48,7 +48,8 @@ class SubscriberTest < Test::Case
       scope.spawn { server.serve }
       sub = OTel::Subscriber.new(service_name: "shop", endpoint: "http://127.0.0.1:#{server.local_address.port}/v1/traces",
                                  sampler: sampler, delay: 50.ms, simple_statements: simple_statements,
-                                 propagators: propagators, exclude_paths: exclude_paths, propagate_to: propagate_to)
+                                 propagators: propagators, exclude_paths: exclude_paths, propagate_to: propagate_to,
+                                 protocol: :json)
       scope.spawn { sub.run }
       Trace.subscribe(sub)
       begin
@@ -585,6 +586,44 @@ class SubscriberTest < Test::Case
     assert_false(records.any? { |r| r.name == "http.client.request" })
   end
 
+  # otel#20: protobuf is the default. A subscriber that sets nothing
+  # (`new`, or `from_env` with no protocol variable) sends
+  # `application/x-protobuf`; each opt-out (`protocol: :json`,
+  # OTEL_EXPORTER_OTLP_PROTOCOL or _TRACES_PROTOCOL `http/json`) sends
+  # JSON.
+  def test_the_default_protocol_is_protobuf
+    types = Atom[Array[String]].new([])
+    server = HTTP::Server.new(HTTP.handler do |req|
+      req.body.read_bytes
+      types.update { |a| a.push(req.headers["content-type"] || "-") }
+      HTTP::Server::Response.text("")
+    end, host: "127.0.0.1", port: 0)
+    Task.scope do |scope|
+      scope.spawn { server.serve }
+      url = "http://127.0.0.1:#{server.local_address.port}/v1/traces"
+      subs = [OTel::Subscriber.new(service_name: "shop", endpoint: url, delay: 10.ms),
+              OTel::Subscriber.from_env({"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" => url}, warn: ->(m: String) { nil }).as(OTel::Subscriber),
+              OTel::Subscriber.new(service_name: "shop", endpoint: url, protocol: :json),
+              OTel::Subscriber.from_env({"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" => url, "OTEL_EXPORTER_OTLP_PROTOCOL" => "http/json"},
+                                        warn: ->(m: String) { nil }).as(OTel::Subscriber),
+              OTel::Subscriber.from_env({"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" => url, "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL" => "http/json"},
+                                        warn: ->(m: String) { nil }).as(OTel::Subscriber)]
+      begin
+        subs.each do |sub|
+          Trace.subscribe(sub)
+          scope.spawn { sub.run }
+          Trace.span("one.op", empty) { |_| nil }
+          Trace.unsubscribe(sub)
+          sub.shutdown(5.seconds)
+        end
+      ensure
+        server.shutdown
+      end
+    end
+    assert_equal(["application/x-protobuf", "application/x-protobuf", "application/json", "application/json", "application/json"],
+                 types.get)
+  end
+
   def test_from_env
     env = {"OTEL_SERVICE_NAME" => "shop", "OTEL_EXPORTER_OTLP_ENDPOINT" => "http://collector:4318/",
            "OTEL_TRACES_SAMPLER" => "traceidratio", "OTEL_TRACES_SAMPLER_ARG" => "0.25",
@@ -605,7 +644,8 @@ class SubscriberTest < Test::Case
   def test_from_env_prepare_and_byte_bound
     signed = Atom[Array[String]].new([])
     server = HTTP::Server.new(HTTP.handler do |req|
-      req.body.read
+      # (Bytes: no protocol is set, so the body is protobuf.)
+      req.body.read_bytes
       signed.update { |a| a.push(req.headers["x-signed"] || "-") }
       HTTP::Server::Response.text("{}")
     end, host: "127.0.0.1", port: 0)
