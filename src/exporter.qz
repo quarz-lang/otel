@@ -2,8 +2,8 @@ require "http"
 require "uri"
 
 # Sends encoded batches to an OTLP/HTTP endpoint (`…/v1/traces`), as
-# `application/json` ([OTLP.encode]) or, with `protocol: :protobuf`,
-# `application/x-protobuf` ([OTLPProtobuf.encode]), retrying what the specification calls retryable
+# `application/x-protobuf` ([OTLPProtobuf.encode]; the default) or, with
+# `protocol: :json`, `application/json` ([OTLP.encode]), retrying what the specification calls retryable
 # (429, 502, 503, 504, and a connection that failed or timed out) with
 # exponential backoff with jitter within the export timeout, and
 # honouring a `Retry-After` given in seconds. Anything else is not
@@ -94,7 +94,7 @@ class Exporter
   def initialize(@endpoint: String, @headers: Hash[String, String] = {}, *, @timeout: Duration = 10.seconds,
                  @retries: Int = 3, @backoff: Duration = 1.second, tls: TLS::Config = TLS::Config.default,
                  prepare: (shareable (HTTP::Client::Request) -> HTTP::Client::Request)? = nil,
-                 @protocol: Symbol = :json)
+                 @protocol: Symbol = :protobuf)
     Exporter.check_endpoint(@endpoint)
     raise ArgumentError.new("otel: protocol #{@protocol.inspect} is not one of #{PROTOCOLS.inspect}") unless PROTOCOLS.include?(@protocol)
     @prepared = !prepare.nil?

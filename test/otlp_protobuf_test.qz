@@ -196,13 +196,17 @@ class OTLPProtobufTest < Test::Case
 
   # The protocol: the variable's values, the keyword, the content type.
   def test_the_protocol
-    assert_equal(:json, OTel::Subscriber.protocol(nil))
-    assert_equal(:json, OTel::Subscriber.protocol(" http/json "))
+    # (otel#20: protobuf when unset.)
+    assert_equal(:protobuf, OTel::Subscriber.protocol(nil))
+    assert_equal(:protobuf, OTel::Subscriber.protocol(""))
     assert_equal(:protobuf, OTel::Subscriber.protocol("http/protobuf"))
+    assert_equal(:json, OTel::Subscriber.protocol(" http/json "))
     e = assert_raise(ArgumentError) { OTel::Subscriber.protocol("grpc") }
     assert_match(/"grpc" is not supported/, e.message)
     assert_raise(ArgumentError) { OTel::Exporter.new("http://127.0.0.1:1/v1/traces", protocol: :grpc) }
     assert_equal("application/x-protobuf", OTel::Exporter.new("http://127.0.0.1:1/v1/traces", protocol: :protobuf).content_type)
-    assert_equal("application/json", OTel::Exporter.new("http://127.0.0.1:1/v1/traces").content_type)
+    assert_equal("application/x-protobuf", OTel::Exporter.new("http://127.0.0.1:1/v1/traces").content_type)
+    assert_equal(:protobuf, OTel::Exporter.new("http://127.0.0.1:1/v1/traces").protocol)
+    assert_equal("application/json", OTel::Exporter.new("http://127.0.0.1:1/v1/traces", protocol: :json).content_type)
   end
 end
